@@ -88,17 +88,11 @@ and never-sent plays from the same export.)
 
 ## Getting users there
 
-The link we send is **`https://savas.ca/scrobblify/recover?ref=lastfm`**. The
+The link we send is **`https://savas.ca/scrobblify/recover`**. The
 production router runs in history mode under `/scrobblify/`, and
 `public/.htaccess`'s SPA fallback already serves `index.html` for it, so no
 server change is needed. In dev's hash mode the same page is
 `/#/recover`.
-
-`ref` is read once on mount and sent as `source` on `recover_viewed` (`lastfm`
-for the messages, `direct` when absent), so replies to the messages can be
-told apart from people who find the URL. The `before_send` sanitizer strips
-the query from `$current_url` as usual; `source` is our own property and
-carries no secret.
 
 Rollout, in order:
 
@@ -108,11 +102,11 @@ Rollout, in order:
    export.
 3. Add the link to each message in the local `affected_users.md` as its own
    last line, keeping the message's wording unchanged:
-   "Fix it yourself here: https://savas.ca/scrobblify/recover?ref=lastfm".
+   "Fix it yourself here: https://savas.ca/scrobblify/recover".
 4. Send the messages by hand from Last.fm (it has no API for messages), a few
    at a time, largest losses first. Leave out the users flagged "Review
    before sending" until they are checked.
-5. Watch `recover_viewed` (`source: lastfm`) → `recover_check_completed` →
+5. Watch `recover_viewed` → `recover_check_completed` →
    `recover_continue` → `scrobble_started` for those users, and
    `recover_check_failed`.
 
@@ -134,7 +128,7 @@ All through `trackEvent` with the existing `app` tag:
 
 | Event | Properties |
 | --- | --- |
-| `recover_viewed` | `source` (`lastfm` / `direct`) |
+| `recover_viewed` | — |
 | `recover_check_started` | `export_plays` |
 | `recover_check_completed` | `export_plays`, `library_plays`, `missing`, `duration_ms` |
 | `recover_check_failed` | `message` (normalised, no request params) |
@@ -157,7 +151,7 @@ Playwright, with the stateful mock library (`tests/lastfmMock.js`):
 - Continue lands on Choose with N selected; with saved progress, the dialog
   shows the recover note.
 - The sign-in round trip returns to `/recover`.
-- Opening `/recover?ref=lastfm` directly (a fresh load, as from a message)
+- Opening `/recover` directly (a fresh load, as from a message)
   renders the page, not a blank one.
 
 ## Out of scope
