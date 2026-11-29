@@ -37,7 +37,7 @@ page:
 4. **Result** (below).
 
 `/recover` sets no beta opt-in. Home gets no link to it; it is reached from
-the messages we send.
+the messages we send (see "Getting users there").
 
 ## Finding what's missing
 
@@ -86,6 +86,40 @@ the dialog adds: "These N plays already include anything your saved progress
 hadn't sent yet, so choose Start over." (The missing set covers both dropped
 and never-sent plays from the same export.)
 
+## Getting users there
+
+The link we send is **`https://savas.ca/scrobblify/recover?ref=lastfm`**. The
+production router runs in history mode under `/scrobblify/`, and
+`public/.htaccess`'s SPA fallback already serves `index.html` for it, so no
+server change is needed. In dev's hash mode the same page is
+`/#/recover`.
+
+`ref` is read once on mount and sent as `source` on `recover_viewed` (`lastfm`
+for the messages, `direct` when absent), so replies to the messages can be
+told apart from people who find the URL. The `before_send` sanitizer strips
+the query from `$current_url` as usual; `source` is our own property and
+carries no secret.
+
+Rollout, in order:
+
+1. Ship `/recover` and wait for the deploy.
+2. Check `curl -I https://savas.ca/scrobblify/recover` answers 200
+   `text/html`, open the link signed out, and go through it once with a real
+   export.
+3. Add the link to each message in the local `affected_users.md` as its own
+   last line, keeping the message's wording unchanged:
+   "Fix it yourself here: https://savas.ca/scrobblify/recover?ref=lastfm".
+4. Send the messages by hand from Last.fm (it has no API for messages), a few
+   at a time, largest losses first. Leave out the users flagged "Review
+   before sending" until they are checked.
+5. Watch `recover_viewed` (`source: lastfm`) → `recover_check_completed` →
+   `recover_continue` → `scrobble_started` for those users, and
+   `recover_check_failed`.
+
+The messages must not go out before step 2: a link to a page that isn't
+deployed yet opens a blank page: the router has no catch-all route
+(src/router.ts).
+
 ## Errors
 
 - Library unreadable (error 17 when unsigned, network, Last.fm down): "We
@@ -100,7 +134,7 @@ All through `trackEvent` with the existing `app` tag:
 
 | Event | Properties |
 | --- | --- |
-| `recover_viewed` | — |
+| `recover_viewed` | `source` (`lastfm` / `direct`) |
 | `recover_check_started` | `export_plays` |
 | `recover_check_completed` | `export_plays`, `library_plays`, `missing`, `duration_ms` |
 | `recover_check_failed` | `message` (normalised, no request params) |
@@ -123,6 +157,8 @@ Playwright, with the stateful mock library (`tests/lastfmMock.js`):
 - Continue lands on Choose with N selected; with saved progress, the dialog
   shows the recover note.
 - The sign-in round trip returns to `/recover`.
+- Opening `/recover?ref=lastfm` directly (a fresh load, as from a message)
+  renders the page, not a blank one.
 
 ## Out of scope
 
