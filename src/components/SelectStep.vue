@@ -131,11 +131,14 @@
           color="primary"
           @click="openConfirm"
           :loading="confirmLoading"
-          :disabled="selectedCount === 0"
+          :disabled="selectedCount === 0 || (recoverySelection && !recoveryConfirmReady)"
         >
           <v-icon start>mdi-music-note</v-icon>
           Scrobble {{ selectedCount }} selected tracks
         </v-btn>
+      </v-card-text>
+      <v-card-text v-if="recoverySelection && !recoveryConfirmReady" class="pt-0" role="status">
+        Getting ready…
       </v-card-text>
     </v-card>
 
@@ -146,6 +149,7 @@
       :estimate="confirmEstimate"
       :background-track-limit="backgroundTrackLimit"
       :saved-progress="savedProgress"
+      :recovery-selection="recoverySelection"
       :has-re-tagged="confirmHasReTagged"
       :all-re-tagged="confirmAllReTagged"
       @confirm="scrobbleSelectedTracks('tab')"
@@ -242,6 +246,13 @@ export default defineComponent({
     backgroundTrackLimit: { type: Number, default: 0 },
     /** Progress saved in this browser, which a fresh run would replace. */
     savedProgress: { type: Object as PropType<SavedProgressSummary | null>, default: null },
+    /** The selection came from /recover, and may already include saved work. */
+    recoverySelection: { type: Boolean, default: false },
+    recoveryConfirmReady: { type: Boolean, default: true },
+    prepareRecoveryConfirm: {
+      type: Function as PropType<(compare: boolean) => Promise<'ready' | 'changed' | 'blocked'>>,
+      default: null,
+    },
   },
   emits: ['complete', 'resume-saved'],
   beforeCreate() {
@@ -312,7 +323,7 @@ export default defineComponent({
       handler(scrobbles: SpotifyListen[]) {
         if (!scrobbles || scrobbles.length === 0) { return; }
         const tracks: any[] = scrobbles.map((scrob: SpotifyListen, i: number) => ({
-          value: false,
+          value: this.recoverySelection,
           id: i,
           track: scrob.trackName,
           artist: scrob.artistName,
@@ -325,6 +336,11 @@ export default defineComponent({
           albumLower: scrob.albumName.toLowerCase(),
         }));
         (this as any)._tracks = tracks;
+        const selectedIds = this.recoverySelection
+          ? new Set(tracks.map((track) => track.id))
+          : new Set<number>();
+        (this as any)._selectedIds = selectedIds;
+        this.selectedCount = selectedIds.size;
         this.totalTrackCount = tracks.length;
         this.trackVersion++;
         this.rebuildFilteredIndices();
@@ -531,6 +547,15 @@ export default defineComponent({
       library can't be read: what this browser itself sent today.
     */
     async openConfirm() {
+      if (this.recoverySelection && !this.recoveryConfirmReady) { return; }
+      if (this.recoverySelection && this.prepareRecoveryConfirm) {
+        this.confirmLoading = true;
+        try {
+          if (await this.prepareRecoveryConfirm(false) !== 'ready') { return; }
+        } finally {
+          this.confirmLoading = false;
+        }
+      }
       const selIds = (this as any)._selectedIds as Set<number>;
       const tracks = (this as any)._tracks as any[];
       let reTagged = 0;
@@ -575,10 +600,27 @@ export default defineComponent({
     },
     resumeSavedProgress() {
       trackEvent('saved_progress_choice', { ...this.savedProgressProps(), choice: 'resume' });
+      this.$store.commit('setRecoverySelection', false);
       this.$emit('resume-saved');
     },
     /** `server`: the user chose to have the background service send these. */
-    scrobbleSelectedTracks(path: 'tab' | 'server' = 'tab') {
+    async scrobbleSelectedTracks(path: 'tab' | 'server' = 'tab') {
+      if (this.recoverySelection && this.prepareRecoveryConfirm) {
+        this.confirmLoading = true;
+        try {
+          const result = await this.prepareRecoveryConfirm(true);
+          if (result === 'blocked') { return; }
+          if (result === 'changed') {
+            this.confirmOpen = true;
+            if (this.savedProgress) {
+              trackEvent('saved_progress_prompt_shown', this.savedProgressProps());
+            }
+            return;
+          }
+        } finally {
+          this.confirmLoading = false;
+        }
+      }
       if (this.savedProgress) {
         trackEvent('saved_progress_choice', { ...this.savedProgressProps(), choice: 'start_over' });
       }
@@ -592,7 +634,15 @@ export default defineComponent({
         track.album,
         !!track.reTagged,
       ));
+      const recoveryCheck = this.recoverySelection && path === 'tab'
+        ? {
+          userName: this.$store.state.recoveryUserName as string,
+          libraryCount: this.$store.state.recoveryLibraryCount as number | null,
+        }
+        : null;
       this.$store.commit('setSelectedScrobbles', scrobbles);
+      this.$store.commit('setRecoverySelection', false);
+      this.$store.commit('setRecoveryPendingSend', recoveryCheck);
       // A fresh selection resets the resume lineage: this is the new "original"
       // import that all later resume progress is measured against.
       this.$store.commit('setOriginalTotalTracks', scrobbles.length);

@@ -19,6 +19,11 @@ export default createRouter({
       component: ScrobbleVue,
     },
     {
+      path: '/recover',
+      name: 'recover',
+      component: () => import(/* webpackChunkName: "recover" */ './views/Recover.vue'),
+    },
+    {
       path: '/about',
       name: 'about',
       // route level code-splitting

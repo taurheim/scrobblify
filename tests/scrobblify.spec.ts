@@ -6,7 +6,12 @@ import path from 'path';
 import JSZip from 'jszip';
 import LastFm from '../src/api/LastFm';
 import Scrobble from '../src/models/Scrobble';
+import SpotifyListen from '../src/models/SpotifyListen';
+import Scrobblify from '../src/scrobblify';
 import { sanitizeCapture, sanitizeUrl } from '../src/services/AnalyticsSanitize';
+import findMissingPlays from '../src/services/MissingPlays';
+import { parseSpotifyHistory } from '../src/services/SpotifyExport';
+import { sameTrack } from '../src/services/TrackMatching';
 // Shared Last.fm mock, also used by the `npm run dev:mock` interactive script.
 import {
   interceptLastFm, mockLastFmAuth, MockLibrary, routeLastFmSignIn,
@@ -501,6 +506,1112 @@ test.describe('About Page', () => {
     await page.waitForTimeout(1500);
     expect(requests.count).toBe(2);
     await expect(page.locator('.about')).toHaveCount(0);
+  });
+});
+
+test.describe('Recover page', () => {
+  async function seedRecoveryProgress(page: Page, completed = 3) {
+    await seedSavedState(page, {
+      userName: 'testuser',
+      totalTracks: 5,
+      completedIndices: Array.from({ length: completed }, (_, index) => index),
+      failedIndices: [],
+      tracks: [1, 2, 3, 4, 5].map((n) => ({
+        track: `Track ${n}`,
+        artist: `Artist ${n}`,
+        album: `Album ${n}`,
+        timestamp: Date.UTC(2024, 0, n),
+      })),
+      originalTotalTracks: 5,
+      originalSucceededCount: completed,
+      sendTimestamps: [],
+      burstCount: 0,
+      dailyCount: 0,
+      dailyCountDate: new Date().toISOString().split('T')[0],
+      savedAt: new Date().toISOString(),
+    });
+  }
+
+  test('opens directly with the missing-plays explanation', async ({ page }) => {
+    await page.goto('/#/recover');
+
+    await expect(page.locator('.recover-page')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Recover missing plays' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Sign in to Last.fm' })).toBeVisible();
+  });
+
+  test('returns to recovery after a fresh Last.fm sign-in', async ({ page }) => {
+    await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await page.evaluate(() => sessionStorage.setItem('scrobblify.signInIntent', JSON.stringify({
+      kind: 'recover', inApp: false, createdAt: Date.now(),
+    })));
+
+    await page.goto('/#/scrobble?token=recover-token');
+
+    await expect(page.locator('.recover-page')).toBeVisible({ timeout: 10000 });
+    await expect(page).toHaveURL(/#\/recover$/);
+  });
+
+  test('keeps the selected export fixed while its recovery check runs', async ({ page }) => {
+    await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    let releaseRead: () => void = () => undefined;
+    let markReadStarted: () => void = () => undefined;
+    const readStarted = new Promise<void>((resolve) => { markReadStarted = resolve; });
+    const readReleased = new Promise<void>((resolve) => { releaseRead = resolve; });
+    await page.route('https://ws.audioscrobbler.com/**', async (route) => {
+      if (new URL(route.request().url()).searchParams.get('method') === 'user.gettoptracks') {
+        markReadStarted();
+        await readReleased;
+      }
+      await route.fallback();
+    });
+    const input = page.locator('.recover-page input[type="file"]');
+    const listened = new Date(Date.now() - 30 * 86400000).toISOString();
+    await input.setInputFiles({
+      name: 'first.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([play('First', 'Artist', listened)]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await readStarted;
+    try {
+      await expect(input).toBeDisabled();
+      await expect(page.locator('.recover-file-picker')).toContainText('first.zip');
+    } finally {
+      releaseRead();
+    }
+    await expect(page.locator('.recover-result')).toContainText('1 play may be missing');
+    await expect(input).toBeEnabled();
+    await input.setInputFiles({
+      name: 'second.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Second', 'Artist', listened),
+          play('Third', 'Artist', listened),
+        ]),
+      }),
+    });
+    await expect(page.locator('.recover-result')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await expect(page.locator('.recover-result')).toContainText('2 plays may be missing');
+  });
+
+  test('does not reopen an abandoned recovery selection when returning to Scrobble', async ({ page }) => {
+    await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const listened = new Date(Date.now() - 30 * 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([play('Missing', 'Artist', listened)]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(page.locator('.select-step')).toBeVisible();
+
+    await page.locator('#nav').getByRole('link', { name: 'Home' }).click();
+    await page.locator('#nav').getByRole('link', { name: 'Scrobble' }).click();
+    await expect(page.locator('.upload-step h2')).toContainText('Upload your Spotify');
+    await expect(page.locator('.select-step')).not.toBeVisible();
+  });
+
+  test('a fresh upload after declining a recovery gate is not preselected', async ({ page, context }) => {
+    await interceptLastFm(page);
+    await context.route('https://listenbrainz.org/**', (route) => route.abort());
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const old = new Date(Date.now() - 30 * 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify(
+          Array.from({ length: 701 }, () => play('Missing', 'Artist', old)),
+        ),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(page.locator('.large-history-gate')).toBeVisible();
+    await page.locator('.large-history-gate').getByRole('link', { name: /Use ListenBrainz instead/ }).click();
+    await expect(page.locator('.large-history-gate')).not.toBeVisible();
+
+    const recent = new Date(Date.now() - 86400000).toISOString();
+    await uploadZip(page, await makeZip({
+      'Streaming_History_Audio_0.json': JSON.stringify([play('New Track', 'Artist', recent)]),
+    }));
+    await page.getByRole('button', { name: 'Find tracks' }).click();
+    await page.locator('.upload-step button:has-text("Choose which tracks to scrobble")').click();
+    await expect(page.locator('.scrobble-action-bar')).toContainText('0 of 1 tracks selected');
+  });
+
+  test('counts repeated re-tagged tracks and continues with only the missing plays', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    library.add({
+      track: 'Midnight', artist: 'Example Artist', album: 'Album', uts: nowSec - 3600,
+    });
+    library.add({
+      track: 'Midnight', artist: 'Example Artist', album: 'Album', uts: nowSec - 7200,
+    });
+    const listened = new Date(Date.now() - 30 * 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_2016-2026_0.json': JSON.stringify(
+          Array.from({ length: 5 }, () => play('Midnight', 'Example Artist', listened)),
+        ),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+
+    await expect(page.locator('.recover-result')).toContainText('3 plays may be missing');
+    await expect(page.locator('.recover-result')).toContainText('can’t identify exactly which listens were missed');
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(page.locator('.select-step')).toBeVisible();
+    await expect(page.locator('.scrobble-action-bar')).toContainText('3 of 3 tracks selected');
+  });
+
+  test('does not re-offer a recent play that was previously re-dated', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    library.add({
+      track: 'Midnight', artist: 'Example Artist', album: 'Album', uts: nowSec - 3600,
+    });
+    const originalDate = new Date((nowSec - 2 * 86400) * 1000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Midnight', 'Example Artist', originalDate),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+
+    await expect(page.locator('.recover-result')).toContainText('No missing plays found');
+    await expect(page.getByRole('button', { name: 'Continue' })).toHaveCount(0);
+  });
+
+  test('uses surplus matching library counts across similar export titles', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const title = 'A very long song title original';
+    library.add({
+      track: title, artist: 'Example Artist', album: 'Album', uts: nowSec - 90 * 86400,
+    });
+    library.add({
+      track: title, artist: 'Example Artist', album: 'Album', uts: nowSec - 90 * 86400 + 1,
+    });
+    const listened = new Date((nowSec - 30 * 86400) * 1000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play(title, 'Example Artist', listened),
+          play(`${title}!`, 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+
+    await expect(page.locator('.recover-result')).toContainText('No missing plays found');
+  });
+
+  test('reassigns library counts when another matching title has no alternative', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    library.add({
+      track: 'abcdefghijklmnop', artist: 'Example Artist', album: 'Album', uts: nowSec - 90 * 86400,
+    });
+    library.add({
+      track: 'abcdefghijklmnoq', artist: 'Example Artist', album: 'Album', uts: nowSec - 90 * 86400 + 1,
+    });
+    const listened = new Date((nowSec - 30 * 86400) * 1000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('abcdefghijklmnop', 'Example Artist', listened),
+          play('xbcdefghijklmnop', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+
+    await expect(page.locator('.recover-result')).toContainText('No missing plays found');
+  });
+
+  test('matches each recent library play at most once before allocating older counts', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const old = new Date((nowSec - 30 * 86400) * 1000).toISOString();
+    const recent = new Date((nowSec - 86400) * 1000).toISOString();
+    const recentAgain = new Date((nowSec - 86400 + 60) * 1000).toISOString();
+    library.add({
+      track: 'Midnight', artist: 'Example Artist', album: 'Album', uts: nowSec - 90 * 86400,
+    });
+    library.add({
+      track: 'Midnight', artist: 'Example Artist', album: 'Album', uts: nowSec - 86400,
+    });
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Midnight', 'Example Artist', old),
+          play('Midnight', 'Example Artist', old),
+          play('Midnight', 'Example Artist', recent),
+          play('Midnight', 'Example Artist', recentAgain),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await expect(page.locator('.recover-result')).toContainText('2 plays may be missing');
+    await page.getByRole('button', { name: 'Continue' }).click();
+
+    await expect(page.locator('.select-step')).toContainText(
+      `Your data spans ${old.slice(0, 10)} to ${recent.slice(0, 10)}`,
+    );
+    await expect(page.locator('.scrobble-action-bar')).toContainText('2 of 2 tracks selected');
+  });
+
+  test('checks the full recent export date range before offering plays again', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const alreadyScrobbled = new Date((nowSec - 7 * 86400) * 1000).toISOString();
+    const missing = new Date((nowSec - 86400) * 1000).toISOString();
+    library.add({
+      track: 'Already There', artist: 'Example Artist', album: 'Album', uts: nowSec - 7 * 86400,
+    });
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Already There', 'Example Artist', alreadyScrobbled),
+          play('Still Missing', 'Example Artist', missing),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+
+    await expect(page.locator('.recover-result')).toContainText('1 play may be missing');
+  });
+
+  test('reports when every export play is already on Last.fm', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const listened = new Date((nowSec - 86400) * 1000).toISOString();
+    library.add({
+      track: 'Already There', artist: 'Example Artist', album: 'Album', uts: nowSec - 86400,
+    });
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Already There', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+
+    await expect(page.locator('.recover-result')).toContainText(
+      'No missing plays found',
+    );
+    await expect(page.locator('.recover-result')).toContainText('Other listening on Last.fm can hide missing plays');
+    await expect(page.getByRole('button', { name: 'Continue' })).toHaveCount(0);
+  });
+
+  test('does not count a recent export match against an older repeated track', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const recent = new Date((nowSec - 86400) * 1000).toISOString();
+    const old = new Date((nowSec - 30 * 86400) * 1000).toISOString();
+    library.add({
+      track: 'Midnight', artist: 'Example Artist', album: 'Album', uts: nowSec - 86400,
+    });
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Midnight', 'Example Artist', old),
+          play('Midnight', 'Example Artist', old),
+          play('Midnight', 'Example Artist', recent),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+
+    await expect(page.locator('.recover-result')).toContainText('2 plays may be missing');
+    expect(library.requests.filter(
+      (request) => request.method === 'user.gettoptracks',
+    )).toHaveLength(1);
+  });
+
+  test('counts older Last.fm matches when the export also contains newer listens', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    library.add({
+      track: 'Midnight', artist: 'Example Artist', album: 'Album', uts: nowSec - 90 * 86400,
+    });
+    const old = new Date((nowSec - 30 * 86400) * 1000).toISOString();
+    const recent = new Date((nowSec - 86400) * 1000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Midnight', 'Example Artist', old),
+          play('Midnight', 'Example Artist', old),
+          play('Midnight', 'Example Artist', recent),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+
+    await expect(page.locator('.recover-result')).toContainText('2 plays may be missing');
+    expect(library.requests.filter(
+      (request) => request.method === 'user.gettoptracks',
+    )).toHaveLength(1);
+  });
+
+  test('uses paginated all-time track counts for older plays', async ({ page }) => {
+    const library = await interceptLastFm(page, { hiddenProfile: true });
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (let index = 0; index < 200; index++) {
+      library.add({
+        track: `Filler ${index}`,
+        artist: 'Other Artist',
+        album: 'Album',
+        uts: nowSec - 90 * 86400,
+      });
+      library.add({
+        track: `Filler ${index}`,
+        artist: 'Other Artist',
+        album: 'Album',
+        uts: nowSec - 90 * 86400 + 1,
+      });
+    }
+    library.add({
+      track: 'Midnight', artist: 'Example Artist', album: 'Album', uts: nowSec - 90 * 86400,
+    });
+
+    const listened = new Date((nowSec - 30 * 86400) * 1000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Midnight', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+
+    await expect(page.locator('.recover-result')).toContainText(
+      'No missing plays found',
+    );
+    const topTrackRequests = library.requests.filter(
+      (request) => request.method === 'user.gettoptracks',
+    );
+    expect(topTrackRequests).toHaveLength(2);
+    expect(topTrackRequests[1]).toMatchObject({
+      page: '2',
+      period: 'overall',
+      signed: true,
+    });
+  });
+
+  test('does not offer recovery when all-time track counts cannot be read', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    library.topTracksError = 8;
+
+    const listened = new Date(Date.now() - 30 * 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+
+    await expect(page.locator('.recover-error')).toContainText(
+      'couldn’t read your Last.fm library',
+    );
+    await expect(page.getByRole('button', { name: 'Continue' })).toHaveCount(0);
+  });
+
+  test('does not offer recovery when recent-history pages are incomplete', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const nowSec = Math.floor(Date.now() / 1000);
+    library.add({
+      track: 'Already There', artist: 'Example Artist', album: 'Album', uts: nowSec - 86400,
+    });
+    await page.route('https://ws.audioscrobbler.com/**', async (route) => {
+      if (new URL(route.request().url()).searchParams.get('method') !== 'user.getrecenttracks') {
+        await route.fallback();
+        return;
+      }
+      await route.fulfill({
+        json: {
+          recenttracks: {
+            track: [],
+            '@attr': {
+              page: '1', perPage: '1000', total: '1', totalPages: '1',
+            },
+          },
+        },
+      });
+    });
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Already There', 'Example Artist', new Date((nowSec - 86400) * 1000).toISOString()),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+
+    await expect(page.locator('.recover-error')).toContainText('couldn’t read your Last.fm library');
+    await expect(page.getByRole('button', { name: 'Continue' })).toHaveCount(0);
+  });
+
+  test('does not offer recovery when track counts cannot cover a recent match', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const nowSec = Math.floor(Date.now() / 1000);
+    library.add({
+      track: 'Already There', artist: 'Example Artist', album: 'Album', uts: nowSec - 86400,
+    });
+    await page.route('https://ws.audioscrobbler.com/**', async (route) => {
+      if (new URL(route.request().url()).searchParams.get('method') !== 'user.gettoptracks') {
+        await route.fallback();
+        return;
+      }
+      await route.fulfill({
+        json: {
+          toptracks: {
+            track: [{ name: 'Another Track', artist: { name: 'Example Artist' }, playcount: '1' }],
+            '@attr': {
+              page: '1', perPage: '200', total: '1', totalPages: '1',
+            },
+          },
+        },
+      });
+    });
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Already There', 'Example Artist', new Date((nowSec - 86400) * 1000).toISOString()),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+
+    await expect(page.locator('.recover-error')).toContainText('couldn’t read your Last.fm library');
+    await expect(page.getByRole('button', { name: 'Continue' })).toHaveCount(0);
+  });
+
+  test('lets a user sign in again when their recovery session has expired', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await routeLastFmSignIn(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    library.topTracksError = 9;
+    const listened = new Date(Date.now() - 30 * 86400000).toISOString();
+    const buffer = await makeZip({
+      'Streaming_History_Audio_0.json': JSON.stringify([
+        play('Missing Track', 'Example Artist', listened),
+      ]),
+    });
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip', mimeType: 'application/zip', buffer,
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+
+    await expect(page.locator('.recover-error')).toContainText('sign in again');
+    await expect(page.getByRole('button', { name: 'Sign in to Last.fm' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Try again' })).toHaveCount(0);
+    expect(await page.evaluate(() => localStorage.getItem('scrobblifyLfmAuthKey'))).toBeNull();
+
+    library.topTracksError = 0;
+    await page.getByRole('button', { name: 'Sign in to Last.fm' }).click();
+    await expect(page).toHaveURL(/#\/recover$/);
+    await expect(page.locator('.recover-signed-in')).toContainText('testuser');
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip', mimeType: 'application/zip', buffer,
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await expect(page.locator('.recover-result')).toContainText('1 play may be missing');
+  });
+
+  test('warns when recovery would replace saved progress', async ({ page }) => {
+    await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await seedRecoveryProgress(page);
+    await page.reload();
+    const listened = new Date(Date.now() - 30 * 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.locator('.scrobble-action-bar button').click();
+
+    await expect(page.locator('.saved-progress-warning')).toContainText(
+      'This check may not include all tracks in your saved progress.',
+    );
+    await expect(page.locator('.saved-progress-warning')).not.toContainText('already include');
+    await page.getByRole('button', { name: 'Resume saved progress' }).click();
+    await expect(page.locator('text=2 tracks ready to scrobble')).toBeVisible();
+    expect((await readSavedState(page))?.originalSucceededCount).toBe(3);
+  });
+
+  test('requires a new check when a missing play is added after the estimate', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const listened = new Date(Date.now() - 30 * 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await expect(page.locator('.recover-result')).toContainText('1 play may be missing');
+
+    library.add({
+      track: 'Missing Track',
+      artist: 'Example Artist',
+      album: 'An Album',
+      uts: Math.floor(Date.now() / 1000),
+    });
+    await page.getByRole('button', { name: 'Continue' }).click();
+
+    await expect(page).toHaveURL(/#\/recover$/);
+    await expect(page.locator('.recover-error')).toContainText('Last.fm history changed');
+    await expect(page.locator('.recover-result')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(page.locator('.recover-result')).toContainText('No missing plays found');
+  });
+
+  test('does not use a recovery estimate if the library changes while it is read', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    let releaseRead: () => void = () => undefined;
+    let markReadStarted: () => void = () => undefined;
+    const readStarted = new Promise<void>((resolve) => { markReadStarted = resolve; });
+    const readReleased = new Promise<void>((resolve) => { releaseRead = resolve; });
+    await page.route('https://ws.audioscrobbler.com/**', async (route) => {
+      if (new URL(route.request().url()).searchParams.get('method') === 'user.gettoptracks') {
+        markReadStarted();
+        await readReleased;
+      }
+      await route.fallback();
+    });
+    const listened = new Date(Date.now() - 30 * 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await readStarted;
+    try {
+      library.add({
+        track: 'Missing Track',
+        artist: 'Example Artist',
+        album: 'An Album',
+        uts: Math.floor(Date.now() / 1000),
+      });
+    } finally {
+      releaseRead();
+    }
+
+    await expect(page.locator('.recover-error')).toContainText('Last.fm history changed');
+    await expect(page.locator('.recover-result')).toHaveCount(0);
+  });
+
+  test('does not continue if the recovery library recheck fails', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const listened = new Date(Date.now() - 30 * 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await expect(page.locator('.recover-result')).toContainText('1 play may be missing');
+    library.recentTracksError = 8;
+
+    await page.getByRole('button', { name: 'Continue' }).click();
+
+    await expect(page).toHaveURL(/#\/recover$/);
+    await expect(page.locator('.recover-error')).toContainText('couldn’t read your Last.fm library');
+    library.recentTracksError = 0;
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(page.locator('.select-step')).toBeVisible();
+  });
+
+  test('requires a new check if Last.fm changes before recovery confirmation', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const listened = new Date(Date.now() - 30 * 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(page.locator('.select-step')).toBeVisible();
+
+    library.add({
+      track: 'Missing Track',
+      artist: 'Example Artist',
+      album: 'An Album',
+      uts: Math.floor(Date.now() / 1000),
+    });
+    await page.locator('.scrobble-action-bar button').click();
+
+    await expect(page.locator('.recover-error')).toContainText('Last.fm history changed');
+    await expect(page.locator('.recover-result')).toHaveCount(0);
+  });
+
+  test('checks for changed history again when a recovery confirmation is accepted', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const listened = new Date(Date.now() - 30 * 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.locator('.scrobble-action-bar button').click();
+    await expect(page.locator('.scrobble-confirm')).toContainText("don't run both at once");
+
+    library.add({
+      track: 'Missing Track',
+      artist: 'Example Artist',
+      album: 'An Album',
+      uts: Math.floor(Date.now() / 1000),
+    });
+    await page.getByRole('button', { name: 'Start scrobbling' }).click();
+
+    await expect(page.locator('.recover-error')).toContainText('Last.fm history changed');
+    await expect(page.locator('.recover-result')).toHaveCount(0);
+  });
+
+  test('requires a new recovery check when the stored Last.fm account changes', async ({ page }) => {
+    test.setTimeout(60000);
+    await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const listened = new Date(Date.now() - 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await expect(page.locator('.recover-result')).toContainText('1 play may be missing');
+
+    await page.evaluate(() => {
+      localStorage.setItem('scrobblifyLfmUserName', 'otheruser');
+      localStorage.setItem('scrobblifyLfmAuthKey', 'other-session-key');
+    });
+    await page.getByRole('button', { name: 'Continue' }).click();
+
+    await expect(page).toHaveURL(/#\/recover$/);
+    await expect(page.locator('.recover-error')).toContainText('Last.fm account changed');
+    await expect(page.locator('.recover-result')).toHaveCount(0);
+    await expect(page.locator('.recover-signed-in')).toContainText('otheruser');
+  });
+
+  test('requires a new recovery check after another tab signs out', async ({ page }) => {
+    await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const listened = new Date(Date.now() - 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await expect(page.locator('.recover-result')).toContainText('1 play may be missing');
+
+    await page.evaluate(() => {
+      localStorage.removeItem('scrobblifyLfmUserName');
+      localStorage.removeItem('scrobblifyLfmAuthKey');
+    });
+    await page.getByRole('button', { name: 'Continue' }).click();
+
+    await expect(page).toHaveURL(/#\/recover$/);
+    await expect(page.locator('.recover-error')).toContainText('Last.fm account changed');
+    await expect(page.locator('.recover-result')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Sign in to Last.fm' })).toBeVisible();
+  });
+
+  test('does not confirm a recovery checked against another account during navigation', async ({ page }) => {
+    test.setTimeout(60000);
+    await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const listened = new Date(Date.now() - 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await expect(page.locator('.recover-result')).toContainText('1 play may be missing');
+    await page.evaluate(() => {
+      const pushState = window.history.pushState.bind(window.history);
+      window.history.pushState = (...args) => {
+        if (String(args[2]).includes('#/scrobble')) {
+          localStorage.setItem('scrobblifyLfmUserName', 'otheruser');
+          localStorage.setItem('scrobblifyLfmAuthKey', 'other-session-key');
+        }
+        return pushState(...args);
+      };
+    });
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(page.locator('text=Currently authenticated as: otheruser')).toBeVisible();
+    await page.locator('.scrobble-action-bar button').click();
+
+    await expect(page.locator('.recover-error')).toContainText('Last.fm account changed');
+    await expect(page.locator('.recover-result')).toHaveCount(0);
+    await expect(page.locator('.recover-signed-in')).toContainText('otheruser');
+  });
+
+  test('waits for saved progress before confirming a recovery selection (#216)', async ({ page }) => {
+    await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await seedRecoveryProgress(page);
+    await page.reload();
+    const listened = new Date(Date.now() - 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await expect(page.locator('.recover-result')).toContainText('1 play may be missing');
+
+    await page.evaluate(() => {
+      const open = indexedDB.open.bind(indexedDB);
+      const waiting: Array<() => void> = [];
+      let held = true;
+      (window as any).__releaseRecoveryDb = () => {
+        held = false;
+        indexedDB.open = open;
+        waiting.splice(0).forEach((resume) => resume());
+      };
+      indexedDB.open = (name: string, version?: number): IDBOpenDBRequest => {
+        const request = open(name, version);
+        Object.defineProperty(request, 'onsuccess', {
+          configurable: true,
+          set(handler: (this: IDBOpenDBRequest, event: Event) => void) {
+            request.addEventListener('success', (event) => {
+              const resume = () => handler.call(request, event);
+              if (held) { waiting.push(resume); } else { resume(); }
+            }, { once: true });
+          },
+        });
+        return request;
+      };
+    });
+    await page.getByRole('button', { name: 'Continue' }).click();
+    const confirmButton = page.locator('.scrobble-action-bar button');
+    try {
+      await expect(confirmButton).toBeDisabled({ timeout: 2000 });
+    } finally {
+      await page.evaluate(() => (window as any).__releaseRecoveryDb());
+    }
+
+    await expect(confirmButton).toBeEnabled();
+    await confirmButton.click();
+    await expect(page.locator('.saved-progress-warning')).toContainText('3 of 5 tracks scrobbled');
+    await page.getByRole('button', { name: 'Resume saved progress' }).click();
+    await expect(page.locator('text=2 tracks ready to scrobble')).toBeVisible();
+    expect((await readSavedState(page))?.originalSucceededCount).toBe(3);
+  });
+
+  test('asks about progress another tab saved before recovery confirmation (#216)', async ({ page, context }) => {
+    await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const listened = new Date(Date.now() - 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await page.evaluate(() => {
+      const { count } = IDBObjectStore.prototype;
+      IDBObjectStore.prototype.count = function countRecoveryState(query?: IDBValidKey | IDBKeyRange) {
+        const request = count.call(this, query);
+        request.addEventListener('success', () => {
+          (window as any).__recoveryStateChecked = true;
+        }, { once: true });
+        return request;
+      };
+    });
+    await page.getByRole('button', { name: 'Continue' }).click();
+    const confirmButton = page.locator('.scrobble-action-bar button');
+    await expect(confirmButton).toBeEnabled();
+    await page.waitForFunction(() => (window as any).__recoveryStateChecked);
+
+    const otherTab = await context.newPage();
+    await otherTab.goto('/#/recover');
+    await seedRecoveryProgress(otherTab);
+    await otherTab.close();
+
+    await confirmButton.click();
+    await expect(page.locator('.saved-progress-warning')).toContainText('3 of 5 tracks scrobbled');
+    await page.getByRole('button', { name: 'Resume saved progress' }).click();
+    await expect(page.locator('text=2 tracks ready to scrobble')).toBeVisible();
+    expect((await readSavedState(page))?.originalSucceededCount).toBe(3);
+  });
+
+  test('asks again if another tab saves progress while recovery confirmation is open (#216)', async ({ page, context }) => {
+    await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const listened = new Date(Date.now() - 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.locator('.scrobble-action-bar button').click();
+    const dialog = page.locator('.scrobble-confirm');
+    await expect(dialog.getByRole('button', { name: 'Start scrobbling' })).toBeVisible();
+
+    const otherTab = await context.newPage();
+    await otherTab.goto('/#/recover');
+    await seedRecoveryProgress(otherTab);
+    await otherTab.close();
+    await dialog.getByRole('button', { name: 'Start scrobbling' }).click();
+
+    await expect(page.locator('.saved-progress-warning')).toContainText('3 of 5 tracks scrobbled');
+    await page.getByRole('button', { name: 'Resume saved progress' }).click();
+    await expect(page.locator('text=2 tracks ready to scrobble')).toBeVisible();
+    expect((await readSavedState(page))?.originalSucceededCount).toBe(3);
+  });
+
+  test('asks again if saved progress advances while recovery confirmation is open (#216)', async ({ page, context }) => {
+    await interceptLastFm(page);
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await seedRecoveryProgress(page);
+    await page.reload();
+    const listened = new Date(Date.now() - 86400000).toISOString();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await makeZip({
+        'Streaming_History_Audio_0.json': JSON.stringify([
+          play('Missing Track', 'Example Artist', listened),
+        ]),
+      }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.locator('.scrobble-action-bar button').click();
+    const dialog = page.locator('.scrobble-confirm');
+    await expect(page.locator('.saved-progress-warning')).toContainText('3 of 5 tracks scrobbled');
+
+    const otherTab = await context.newPage();
+    await otherTab.goto('/#/recover');
+    await seedRecoveryProgress(otherTab, 4);
+    await otherTab.close();
+    await dialog.getByRole('button', { name: 'Start over' }).click();
+
+    await expect(page.locator('.saved-progress-warning')).toContainText('4 of 5 tracks scrobbled');
+    await page.getByRole('button', { name: 'Resume saved progress' }).click();
+    await expect(page.locator('text=1 tracks ready to scrobble')).toBeVisible();
+    expect((await readSavedState(page))?.originalSucceededCount).toBe(4);
+  });
+
+  test('matches a case-corrected library title and does not send anything when history cannot be read', async ({ page }) => {
+    const library = await interceptLastFm(page, { hiddenProfile: true });
+    await page.goto('/#/recover');
+    await mockLastFmAuth(page);
+    await page.reload();
+    const nowSec = Math.floor(Date.now() / 1000);
+    library.add({
+      track: 'the song', artist: 'Example Artist', album: 'Album', uts: nowSec - 3600,
+    });
+
+    const listened = new Date(Date.now() - 30 * 86400000).toISOString();
+    const buffer = await makeZip({
+      'Streaming_History_Audio_2016-2026_0.json': JSON.stringify([
+        play('The Song', 'Example Artist', listened),
+      ]),
+    });
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip', mimeType: 'application/zip', buffer,
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await expect(page.locator('.recover-result')).toContainText('No missing plays found');
+
+    library.topTracksError = 8;
+    await page.reload();
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip', mimeType: 'application/zip', buffer,
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await expect(page.locator('.recover-error')).toContainText('couldn’t read your Last.fm library');
+    await expect(page.getByRole('button', { name: 'Continue' })).toHaveCount(0);
   });
 });
 
@@ -1371,6 +2482,108 @@ test.describe('Scrobble Step', () => {
 });
 
 test.describe('LastFm API client', () => {
+  function apiWithPages(pages: unknown[]): LastFm {
+    const api = new LastFm('test-api-key', 'test-shared-secret');
+    (api as any).userName = 'testuser';
+    (api as any).userAuthKey = 'fake-session-key';
+    (api as any).makeRequest = async (_method: string, params: Record<string, string>) => (
+      pages[Number(params.page || '1') - 1]
+    );
+    return api;
+  }
+
+  function topPage(page: number, tracks: unknown, total: number, perPage: number, totalPages: number) {
+    return {
+      toptracks: {
+        track: tracks,
+        '@attr': {
+          page: String(page), total: String(total), perPage: String(perPage), totalPages: String(totalPages),
+        },
+      },
+    };
+  }
+
+  function recentPage(page: number, tracks: unknown, total: number, perPage: number, totalPages: number) {
+    return {
+      recenttracks: {
+        track: tracks,
+        '@attr': {
+          page: String(page), total: String(total), perPage: String(perPage), totalPages: String(totalPages),
+        },
+      },
+    };
+  }
+
+  const topTrack = (name: string) => ({
+    name, artist: { name: 'Artist' }, playcount: '1',
+  });
+  const recentTrack = (name: string, timestamp: number) => ({
+    name, artist: { '#text': 'Artist' }, date: { uts: String(timestamp) },
+  });
+  const from = new Date('2024-01-01T00:00:00Z');
+  const to = new Date('2024-01-02T00:00:00Z');
+
+  test('recovery accepts an empty Last.fm top-tracks chart with zero pages', async () => {
+    const api = apiWithPages([topPage(1, [], 0, 200, 0)]);
+    await expect(api.getAllTimeTrackCounts()).resolves.toEqual([]);
+  });
+
+  test('recovery rejects zero top-track pages with a nonzero total', async () => {
+    const api = apiWithPages([topPage(1, [], 1, 200, 0)]);
+    await expect(api.getAllTimeTrackCounts()).rejects.toThrow();
+  });
+
+  test('recovery rejects a truncated top-tracks page', async () => {
+    const api = apiWithPages([
+      topPage(1, [topTrack('A')], 3, 2, 2),
+      topPage(2, [topTrack('C')], 3, 2, 2),
+    ]);
+    await expect(api.getAllTimeTrackCounts()).rejects.toThrow();
+  });
+
+  test('recovery rejects a repeated top-track across pages', async () => {
+    const api = apiWithPages([
+      topPage(1, [topTrack('A'), topTrack('B')], 3, 2, 2),
+      topPage(2, [topTrack('A')], 3, 2, 2),
+    ]);
+    await expect(api.getAllTimeTrackCounts()).rejects.toThrow();
+  });
+
+  test('recovery reads a singleton recent-history track', async () => {
+    const api = apiWithPages([recentPage(1, recentTrack('A', 1704067300), 1, 200, 1)]);
+    const plays = await api.getAllScrobblesInRange(from, to, undefined, { requireComplete: true });
+    expect(plays.map((scrobble) => scrobble.track)).toEqual(['A']);
+  });
+
+  test('recovery rejects a truncated recent-history page', async () => {
+    const api = apiWithPages([recentPage(1, [recentTrack('A', 1704067300)], 2, 200, 1)]);
+    await expect(
+      api.getAllScrobblesInRange(from, to, undefined, { requireComplete: true }),
+    ).rejects.toThrow();
+  });
+
+  test('recovery rejects a repeated recent-history play across pages', async () => {
+    const a = recentTrack('A', 1704067300);
+    const api = apiWithPages([
+      recentPage(1, [a, recentTrack('B', 1704067200)], 3, 2, 2),
+      recentPage(2, [a], 3, 2, 2),
+    ]);
+    await expect(
+      api.getAllScrobblesInRange(from, to, undefined, { requireComplete: true }),
+    ).rejects.toThrow();
+  });
+
+  test('recovery ignores now-playing entries when validating recent-history totals', async () => {
+    const api = apiWithPages([
+      recentPage(1, [
+        { name: 'Playing now', artist: { '#text': 'Artist' }, '@attr': { nowplaying: 'true' } },
+        recentTrack('A', 1704067300),
+      ], 1, 200, 1),
+    ]);
+    const plays = await api.getAllScrobblesInRange(from, to, undefined, { requireComplete: true });
+    expect(plays.map((scrobble) => scrobble.track)).toEqual(['A']);
+  });
+
   test('uses integer timestamps and redacts secrets in Last.fm API errors', async () => {
     const api = new LastFm('test-api-key', 'test-shared-secret');
     (api as any).userAuthKey = 'fake-session-key';
@@ -1416,6 +2629,80 @@ test.describe('LastFm API client', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+test.describe('Recovery matching', () => {
+  test('ordinary duplicate checks retain their original case-sensitive title matching', async () => {
+    const api = new LastFm('test-api-key', 'test-shared-secret');
+    const scrobblify = new Scrobblify(api);
+    const timestamp = new Date('2024-01-01T00:00:00Z');
+    const listen = new SpotifyListen('Artist', 'The Song', timestamp, 200000);
+    const existing = new Scrobble('THE SONG', 'Artist', timestamp);
+
+    const ordinary = await scrobblify.filterDuplicates([listen], undefined, [existing]);
+    expect(ordinary.unique).toHaveLength(1);
+    const options = { consumeMatches: true, caseInsensitive: true };
+    const recovery = await scrobblify.filterDuplicates([listen], undefined, [existing], options);
+    expect(recovery.unique).toHaveLength(0);
+  });
+
+  test('the individual duplicate check preserves its original case-sensitive matching', async () => {
+    const api = new LastFm('test-api-key', 'test-shared-secret');
+    const timestamp = new Date('2024-01-01T00:00:00Z');
+    (api as any).getPlaysInTimeRange = async () => [new Scrobble('The Song', 'Artist', timestamp)];
+    const scrobblify = new Scrobblify(api);
+
+    await expect(scrobblify.isAlreadyScrobbled(new Scrobble('The Song', 'Artist', timestamp)))
+      .resolves.toBe(true);
+    await expect(scrobblify.isAlreadyScrobbled(new Scrobble('THE SONG', 'Artist', timestamp)))
+      .resolves.toBe(false);
+    await expect(scrobblify.isAlreadyScrobbled(new Scrobble('The Song', 'artist', timestamp)))
+      .resolves.toBe(false);
+  });
+
+  test('preserves the shared track-similarity rule for indexed candidates', () => {
+    const cases = [
+      ['A', 'a'],
+      ['A', 'b'],
+      ['A  Long Song Title', 'along song title'],
+      ['abcdefghijklmnop', 'xbcdefghijklmnop'],
+      ['abcdefghijklmnop', 'xbcdefghijklmnoq'],
+      ['aaaaaabaaaaaabaaaaaa', 'aaaaaaabaaaaaabaaaaa'],
+      ['😂 favourite song name', '😂 favourite song name!'],
+    ];
+    for (const [exportTitle, libraryTitle] of cases) {
+      const listen = new SpotifyListen('Artist', exportTitle, new Date('2024-01-01'), 200000);
+      const missing = findMissingPlays(
+        [listen],
+        [{ artist: 'ARTIST', track: libraryTitle, playCount: 1 }],
+        [],
+      );
+      expect(missing).toHaveLength(sameTrack('Artist', exportTitle, 'ARTIST', libraryTitle) ? 0 : 1);
+    }
+  });
+
+  test('handles a large same-artist catalogue without blocking on pairwise comparisons', () => {
+    test.setTimeout(60000);
+    let seed = 123456;
+    const names = Array.from({ length: 1200 }, () => {
+      let title = '';
+      for (let index = 0; index < 32; index++) {
+        seed = (1664525 * seed + 1013904223) % 4294967296;
+        title += String.fromCharCode(97 + (Math.floor(seed / 65536) % 26));
+      }
+      return title;
+    });
+    const listens = (titles: string[]) => titles.map(
+      (title) => new SpotifyListen('Artist', title, new Date('2024-01-01'), 200000),
+    );
+    const counts = names.map((track) => ({ artist: 'Artist', track, playCount: 1 }));
+    const start = Date.now();
+
+    expect(findMissingPlays(listens(names), counts, [])).toHaveLength(0);
+    expect(findMissingPlays(listens(names.slice(0, 800).map((name) => `${name}!`)), counts, []))
+      .toHaveLength(0);
+    expect(Date.now() - start).toBeLessThan(4000);
   });
 });
 
@@ -3802,6 +5089,20 @@ test.describe('Re-tagged old plays', () => {
 });
 
 test.describe('Import robustness', () => {
+  test('keeps all plays in a very large history file', async () => {
+    test.setTimeout(60000);
+    const zip = new JSZip();
+    const listened = '2024-01-01T00:00:00.000Z';
+    const rows = Array.from({ length: 150000 }, () => play('Track', 'Artist', listened));
+    zip.file('Streaming_History_Audio_0.json', JSON.stringify(rows));
+    const parser = new Scrobblify(new LastFm('', ''));
+
+    const result = await parseSpotifyHistory(zip, (json) => parser.parseSpotifyJson(json));
+
+    expect(result.failedFiles).toEqual([]);
+    expect(result.listens).toHaveLength(rows.length);
+  });
+
   test('one malformed history file does not throw away the whole import', async ({ page }) => {
     await goToUploadStep(page);
 

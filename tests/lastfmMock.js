@@ -27,13 +27,17 @@ const LOGIN_REQUIRED = { error: 17, message: 'Login: User required to be logged 
 
 /**
  * @param {number} dailyCap
- * @param {{ hiddenProfile?: boolean, recentTracksError?: number }} options
+ * @param {{ hiddenProfile?: boolean, recentTracksError?: number, topTracksError?: number }} options
  *   `hiddenProfile`: the user hides their recent listening, so an *unsigned*
  *   `user.getrecenttracks` is refused with error 17 and only a request signed
  *   with their session key is answered. `recentTracksError`: every
  *   `user.getrecenttracks`, signed or not, fails with this Last.fm error code.
+ *   `topTracksError`: every `user.gettoptracks`, signed or not, fails with
+ *   this Last.fm error code.
  */
-function createLibrary(dailyCap = DEFAULT_DAILY_CAP, { hiddenProfile = false, recentTracksError = 0 } = {}) {
+function createLibrary(dailyCap = DEFAULT_DAILY_CAP, {
+  hiddenProfile = false, recentTracksError = 0, topTracksError = 0,
+} = {}) {
   const plays = [];
   const countOnDay = (uts) => {
     const day = Math.floor(uts / SECONDS_PER_DAY);
@@ -44,6 +48,8 @@ function createLibrary(dailyCap = DEFAULT_DAILY_CAP, { hiddenProfile = false, re
     dailyCap,
     hiddenProfile,
     recentTracksError,
+    topTracksError,
+    requests: [],
     /** Store a play as Last.fm would: silently not at all once its day is full. */
     add(play) {
       if (countOnDay(play.uts) < this.dailyCap) {
@@ -101,7 +107,54 @@ function recentTracksBody(library, params) {
         page: String(page),
         perPage: String(limit),
         total: String(inRange.length),
-        totalPages: String(Math.max(1, Math.ceil(inRange.length / limit))),
+        totalPages: String(Math.ceil(inRange.length / limit)),
+      },
+    },
+  };
+}
+
+function topTracksBody(library, params) {
+  const counts = new Map();
+  for (const play of library.plays) {
+    const key = `${play.artist.toLowerCase()}\u0000${play.track.toLowerCase()}`;
+    const current = counts.get(key);
+    if (current) {
+      current.playcount += 1;
+    } else {
+      counts.set(key, {
+        name: play.track,
+        artist: play.artist,
+        playcount: 1,
+      });
+    }
+  }
+  const tracks = [...counts.values()].sort((a, b) => b.playcount - a.playcount);
+  const limit = Math.max(1, Number(params.get('limit') || 50));
+  const page = Math.max(1, Number(params.get('page') || 1));
+  const totalPages = Math.ceil(tracks.length / limit);
+  return {
+    toptracks: {
+      track: tracks
+        .slice((page - 1) * limit, page * limit)
+        .map((track, index) => ({
+          '@attr': { rank: String((page - 1) * limit + index + 1) },
+          name: track.name,
+          playcount: String(track.playcount),
+          mbid: '',
+          url: `https://www.last.fm/music/${encodeURIComponent(track.artist)}/_/${encodeURIComponent(track.name)}`,
+          artist: {
+            name: track.artist,
+            mbid: '',
+            url: `https://www.last.fm/music/${encodeURIComponent(track.artist)}`,
+          },
+          streamable: { fulltrack: '0', '#text': '0' },
+        })),
+      '@attr': {
+        user: MOCK_USER,
+        page: String(page),
+        perPage: String(limit),
+        total: String(tracks.length),
+        totalPages: String(totalPages),
       },
     },
   };
@@ -123,6 +176,12 @@ function recentTracksBody(library, params) {
  */
 function handleLastFm(params, library) {
   const apiMethod = params.get('method');
+  library.requests.push({
+    method: apiMethod || '',
+    page: params.get('page') || '1',
+    period: params.get('period'),
+    signed: Boolean(params.get('sk') && params.get('api_sig')),
+  });
 
   const json = (payload) => ({
     status: 200,
@@ -154,6 +213,16 @@ function handleLastFm(params, library) {
       return { ...json(LOGIN_REQUIRED), status: 403 };
     }
     return json(recentTracksBody(library, params));
+  }
+
+  if (apiMethod === 'user.gettoptracks') {
+    if (library.topTracksError) {
+      return { ...json({ error: library.topTracksError, message: 'Mocked failure' }), status: 403 };
+    }
+    if (library.hiddenProfile && !(params.get('sk') && params.get('api_sig'))) {
+      return { ...json(LOGIN_REQUIRED), status: 403 };
+    }
+    return json(topTracksBody(library, params));
   }
 
   if (apiMethod === 'track.scrobble') {

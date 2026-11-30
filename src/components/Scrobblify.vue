@@ -174,6 +174,9 @@
           <select-step
             :background-track-limit="backgroundTrackLimit"
             :saved-progress="savedProgress"
+            :recovery-selection="$store.state.recoverySelection"
+            :recovery-confirm-ready="!sendingBlocked && (!hasResumableState || savedProgress !== null)"
+            :prepare-recovery-confirm="prepareRecoveryConfirm"
             v-on:complete="onSelectionComplete"
             v-on:resume-saved="resumeFromSaved"
           ></select-step>
@@ -378,13 +381,35 @@ function isUnsentSelection(state: ScrobbleState | null, importId: string): boole
     && !state.pendingReTagTimestampSec;
 }
 
-/** This load came back from Last.fm (`token`) to send or resume something. */
+function sameSavedValue(first: unknown, second: unknown): boolean {
+  if (Object.is(first, second)) { return true; }
+  if (Array.isArray(first) && Array.isArray(second)) {
+    return first.length === second.length
+      && first.every((value, index) => sameSavedValue(value, second[index]));
+  }
+  if (!first || !second || typeof first !== 'object' || typeof second !== 'object'
+    || Array.isArray(first) || Array.isArray(second)) {
+    return false;
+  }
+  const left = first as Record<string, unknown>;
+  const right = second as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length
+    && keys.every((key) => Object.prototype.hasOwnProperty.call(right, key)
+      && sameSavedValue(left[key], right[key]));
+}
+
+/** This load came back from Last.fm (`token`) to carry on with its intent. */
 function returningToCarryOn(query: Record<string, unknown>): boolean {
   if (!query.token) {
     return false;
   }
   const intent = peekSignInIntent(true);
-  return !!intent && (intent.kind === 'send' || intent.kind === 'resume');
+  return !!intent && (
+    intent.kind === 'send'
+    || intent.kind === 'resume'
+    || intent.kind === 'recover'
+  );
 }
 
 /**
@@ -855,6 +880,7 @@ export default defineComponent({
     }
   },
   beforeUnmount() {
+    this.$store.commit('setRecoverySelection', false);
     // Not reactive. Sign-in work still awaiting (`onAuthenticated`) checks it
     // after every await, so a page the user has left doesn't act or consume
     // the intent.
@@ -2814,6 +2840,10 @@ export default defineComponent({
         if (!intent || intent.kind === 'reconnect') {
           return;
         }
+        if (intent.kind === 'recover') {
+          await this.$router.replace({ name: 'recover' });
+          return;
+        }
         if (intent.kind === 'resume') {
           // `resumeFromSaved` refuses by itself while sending is withheld.
           if (this.hasResumableState) {
@@ -2907,6 +2937,8 @@ export default defineComponent({
             retry = { kind: 'send', importId: intent.importId, checkDuplicates: intent.checkDuplicates };
             note = 'selection';
           }
+        } else if (intent && intent.kind === 'recover') {
+          retry = { kind: 'recover' };
         } else if (intent && intent.kind === 'resume') {
           retry = { kind: 'resume' };
           note = 'progress';
@@ -3122,6 +3154,53 @@ export default defineComponent({
         this.errorDetails = (e as Error).message || String(e);
         this.showError = true;
         return null;
+      }
+    },
+    async prepareRecoveryConfirm(compare: boolean): Promise<'ready' | 'changed' | 'blocked'> {
+      if (this.sendingBlocked || (this as any)._unmounted) { return 'blocked'; }
+      const api = this.$store.state.lfmApi as LastFm;
+      const accountMatches = () => api.matchesStoredSession(this.$store.state.recoveryUserName);
+      const returnToRecovery = async (reason: string): Promise<'blocked'> => {
+        await this.$router.replace({ name: 'recover', query: { [reason]: '1' } });
+        return 'blocked';
+      };
+      if (!accountMatches()) { return returnToRecovery('account_changed'); }
+      try {
+        const state = await this.stateManager.loadState();
+        if (this.sendingBlocked || (this as any)._unmounted) { return 'blocked'; }
+        if (!accountMatches()) { return returnToRecovery('account_changed'); }
+        let libraryCount: number;
+        try {
+          libraryCount = await api.getLibraryCount();
+        } catch {
+          if (!accountMatches()) { return returnToRecovery('account_changed'); }
+          this.errorMessage = "Couldn't recheck your Last.fm history. Please try again.";
+          this.errorDetails = '';
+          this.showError = true;
+          return 'blocked';
+        }
+        if (this.sendingBlocked || (this as any)._unmounted) { return 'blocked'; }
+        if (!accountMatches()) { return returnToRecovery('account_changed'); }
+        if (libraryCount !== this.$store.state.recoveryLibraryCount) {
+          return returnToRecovery('history_changed');
+        }
+        const previous = (this as any)._recoveryConfirmedState as ScrobbleState | null | undefined;
+        const changed = compare && !sameSavedValue(previous ?? null, state);
+        (this as any)._recoveryConfirmedState = compare && !changed ? null : state;
+        this.hasResumableState = !!state;
+        this.savedProgress = state ? {
+          succeeded: state.originalSucceededCount ?? state.completedIndices.length,
+          total: state.originalTotalTracks || state.totalTracks,
+        } : null;
+        await this.$nextTick();
+        if (this.sendingBlocked || (this as any)._unmounted) { return 'blocked'; }
+        if (!accountMatches()) { return returnToRecovery('account_changed'); }
+        return changed ? 'changed' : 'ready';
+      } catch (e) {
+        this.errorMessage = "Couldn't check saved progress in this browser. Please try again.";
+        this.errorDetails = '';
+        this.showError = true;
+        return 'blocked';
       }
     },
     /**

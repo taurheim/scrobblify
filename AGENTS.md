@@ -134,6 +134,7 @@ Errors arrive two ways: a filterable `scrobblify_error` event (properties:
 | Scrobbling | `scrobble.repeatedFailures` |
 | Session state | `scrobblify.resumeFromSaved`, `scrobblify.onImportFile`, `scrobblify.onImportFile.unreadable` (the browser couldn't read a chosen progress file), `scrobblify.onImportFile.damaged` (its text isn't valid JSON), `scrobblify.onSaveAndExit`, `scrobblify.onAutoSave`, `scrobblify.onCheckpoint` (reported once per page load), `scrobblify.onDownloadProgress`, `scrobblify.saveBeforeSignIn` (a signed-out selection couldn't be saved before the Last.fm redirect) |
 | Sign-in | `scrobblify.deferredDuplicates` (the duplicate check deferred to after sign-in failed, and the queue is sent unfiltered; or saving its result failed, and the filtered queue is sent from memory) |
+| Recovery | `recover.check` (the signed Last.fm history read failed; reports only a generic safe error because raw request details can include the username and date range; recovery never offers Continue in this case) |
 | Uncaught | `vue.errorHandler`, `window.onerror`, `unhandledrejection` |
 
 Last.fm failures are normalized to `Last.fm API error <code> (HTTP <status>)`
@@ -153,6 +154,13 @@ params** — an early version leaked a user's Last.fm session key into analytics
 `stale_build_detected` / `stale_build_reload_clicked` /
 `stale_build_older_ignored` / `chunk_load_failed` are outside the funnel (see
 "Old builds keep running" above).
+The recovery flow is `recover_viewed` →
+`recover_check_started` / `recover_check_completed` or `recover_check_failed` →
+`recover_continue`. The start and completion events carry `export_plays`;
+completion also has `library_plays`, `missing` and `duration_ms`, failure has a normalized
+`message`, and continuation carries the missing-play count. A recovery sign-in
+uses `sign_in_started` with `intent: recover`; after Continue, the ordinary
+`tracks_selected` and scrobble events describe sending the recovered plays.
 
 Since 2026-11-21 signing in comes *after* choosing (see "Signing in after
 choosing" below). `/scrobble` opens on Upload, so `step_viewed` starts at step

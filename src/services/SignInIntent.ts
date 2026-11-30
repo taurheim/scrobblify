@@ -12,6 +12,7 @@ import { trackEvent } from '@/services/Analytics';
  *   resume    saved progress should resume once signed in
  *   reconnect the user asked to sign in (Home's "Re-connect to last.fm", or
  *             the sign-in banner after a refused progress file)
+ *   recover   a recovery page is waiting for the user to sign in
  *   takeBack  Home's "Scrobble the rest locally": take server job `jobId`'s
  *             remaining tracks back into this browser
  */
@@ -19,6 +20,7 @@ export type SignInPurpose =
   | { kind: 'send'; importId: string; checkDuplicates: boolean }
   | { kind: 'resume' }
   | { kind: 'reconnect' }
+  | { kind: 'recover' }
   | { kind: 'takeBack'; jobId: string };
 
 /**
@@ -46,7 +48,7 @@ function parseIntent(raw: string | null): SignInIntent | null {
       inApp: parsed.inApp === true,
       createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : NaN,
     };
-    if (parsed.kind === 'resume' || parsed.kind === 'reconnect') {
+    if (parsed.kind === 'resume' || parsed.kind === 'reconnect' || parsed.kind === 'recover') {
       return { kind: parsed.kind, ...meta };
     }
     if (parsed.kind === 'send' && typeof parsed.importId === 'string') {

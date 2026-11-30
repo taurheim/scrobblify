@@ -2028,6 +2028,39 @@ test.describe('Choosing the server in the confirm dialog', () => {
     expect(scrobbles).toEqual([]);
   });
 
+  test('a recovery selection can be handed to the background worker', async ({ page, baseURL }) => {
+    const { scrobbles, preflights } = await openWithWorker(page, baseURL, { signedIn: true });
+    await page.goto('/#/recover');
+    const old = Date.now() - 30 * 86400000;
+    const zip = new JSZip();
+    zip.file('Streaming_History_Audio_0.json', JSON.stringify(
+      Array.from({ length: 1500 }, (_, i) => ({
+        ts: new Date(old + i * 1000).toISOString(),
+        master_metadata_track_name: 'Missing Track',
+        master_metadata_album_artist_name: 'Example Artist',
+        master_metadata_album_album_name: 'An Album',
+        ms_played: 300000,
+      })),
+    ));
+    await page.locator('.recover-page input[type="file"]').setInputFiles({
+      name: 'spotify.zip',
+      mimeType: 'application/zip',
+      buffer: await zip.generateAsync({ type: 'nodebuffer' }),
+    });
+    await page.getByRole('button', { name: 'Find my missing plays' }).click();
+    await expect(page.locator('.recover-result')).toContainText('1,500 plays may be missing');
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(page.locator('.large-history-gate')).toContainText('Scrobble the rest for me');
+    await page.getByRole('button', { name: 'I understand, continue' }).click();
+    await page.getByRole('button', { name: 'Scrobble 1500 selected tracks' }).click();
+    await page.getByRole('button', { name: 'Let Scrobblify scrobble for me (beta)' }).click();
+
+    await expectHomeShowsJob(page);
+    expect(preflights).toHaveLength(1);
+    expect(preflights[0]).toMatchObject({ username: 'testuser' });
+    expect(scrobbles).toEqual([]);
+  });
+
   test('"scrobble locally" signs in to Last.fm here and lands ready to send', async ({ page, baseURL }) => {
     const events = captureEvents(page);
     const { scrobbles, preflights } = await openWithWorker(page, baseURL);

@@ -16,8 +16,8 @@ are no longer in the browser. Their re-dated timestamps were invented at send
 time, so the library's dates can't be mapped back to export rows either. Names
 can.
 
-We want a page we can link these users to that finds the plays missing from
-their Last.fm and sends them, without re-sending the ones already there.
+We want a page we can link these users to that estimates which plays are
+missing from their Last.fm and helps send them, while minimizing re-sends.
 
 ## The page: `/recover`
 
@@ -32,8 +32,8 @@ page:
 2. **Upload** the Spotify export. Reuses the existing ZIP classification and
    parsing (`classifyZip`, `parseSpotifyJson`, the per-file skip rules). A
    progress file or the "Account data" export gets the existing messages.
-3. **Check** the library (below), with progress text "Reading your Last.fm
-   history: X of Y…".
+3. **Check** the library (below), with progress text "Checking your Last.fm
+   track counts: X of Y…".
 4. **Result** (below).
 
 `/recover` sets no beta opt-in. Home gets no link to it; it is reached from
@@ -44,35 +44,50 @@ the messages we send (see "Getting users there").
 A pure module, `src/services/MissingPlays.ts` (no Vue, no network), with a
 thin caller in the page.
 
-**Window.** Re-dated plays were stamped at send time, which is always after
-the export was made, so the library is read from the export's newest listen
-(minus `CONFLICT_BUFFER_TIME_MS`) to now, with the existing paginated
-`LastFm.getAllScrobblesInRange` (signed via `readRecentTracks`, so hidden
-profiles work for their owner, #137).
+**History sources.** Re-tagged plays were stamped at send time, so their
+original Spotify dates cannot identify when they entered Last.fm. Compare
+them against paginated all-time counts from `user.getTopTracks` instead of
+downloading every library play. The request is signed for the authenticated
+user; if it fails or cannot be fully paginated, fail the check rather than
+guessing that plays are missing.
 
-**Matching re-dated plays — by count.** Group the export's plays that would be
-re-dated (older than the 14-day window) by (artist, track). Count library
-plays in the window per (artist, track), matching names with the same
-normalisation and similarity rule as `dropAlreadyScrobbled`
-(`src/scrobblify.ts`, coefficient 0.9), so Last.fm's autocorrections still
-match. For each group, missing = max(0, export count − library count); keep
-the **newest** that many export plays and drop the oldest, since the queue
-was sent oldest first. Share the similarity helper rather than copy it.
+Plays within 14 days first use the timestamp duplicate check against the
+relevant recent-history range, fetched through `LastFm.getAllScrobblesInRange`
+and signed via `readRecentTracks`, so hidden profiles work for their owner
+(#137). Recovery requires a complete, stable pagination response. Each
+recent library play can match at most one export play, and those matches are
+reserved from the all-time counts before matching anything else. Competing
+recent matches can be reassigned so an earlier match does not unnecessarily
+leave another already-stored play unmatched.
 
-The user's own listening in the window counts as "already there", so the
-result can only undercount, never duplicate.
+**Matching by count.** Scrobblify previously re-dated the entire export when
+the old-play option was selected, so even an unmatched recent export play may
+already be on Last.fm under a synthetic timestamp. Group all remaining export
+plays by (artist, track), not only the old ones, and compare them with
+all-time counts using the same normalisation and similarity rule as
+`dropAlreadyScrobbled` (`src/scrobblify.ts`, coefficient 0.9). Share the
+similarity helper rather than copy it. Allocate each library count at most
+once, including across similar titles, and reassign earlier allocations when
+that permits more matches. Keep the **newest** unmatched listens, since the
+queue was sent oldest first.
 
-**Plays keeping their real date** (within 14 days) go through the existing
-timestamp check (`filterDuplicates`), unchanged.
+Any existing Last.fm play of the same track counts as "already there",
+including plays from before Scrobblify was used. This can undercount missing
+plays when the user has independently scrobbled the same track, but avoids
+resending duplicates.
 
 **Output.** `{ missing: SpotifyListen[], exportPlays, libraryPlays }`, with
-`missing` in export order and the existing `reTagged` flags.
+`missing` in chronological order. Old plays are flagged `reTagged`; recent
+ones keep their real dates.
 
 ## Result
 
-- **Nothing missing**: "Everything from this export is on Last.fm."
-- **Some missing**: "**N plays from this export aren't on your Last.fm.**
-  About M days at 700 a day." (`ScrobbleEstimate`'s budget) and **Continue**.
+- **Nothing found**: "No missing plays found", noting that other listening
+  can hide missing plays.
+- **A shortfall**: "**N plays may be missing**", explaining that the exact
+  missed listens cannot be identified, an estimate of the time at 700 a day
+  (`ScrobbleEstimate`'s budget), and **Continue**. Different track names can
+  also affect the estimate.
 
 **Continue** stores the missing plays as the selection and opens `/scrobble`
 on Choose (step 3) with all of them selected, as a fresh import with a new
@@ -82,9 +97,30 @@ sending.
 
 **Saved progress.** If this browser has saved progress, #102's prompt still
 appears in the confirmation dialog. When the selection came from `/recover`,
-the dialog adds: "These N plays already include anything your saved progress
-hadn't sent yet, so choose Start over." (The missing set covers both dropped
-and never-sent plays from the same export.)
+the dialog adds: "This check may not include all tracks in your saved
+progress." Neither the selected export nor the count-based estimate can
+guarantee that the saved queue is included.
+
+The page binds its estimate to the signed-in Last.fm account and session.
+Changing accounts or signing out during the check, navigation or confirmation
+invalidates the estimate and asks for another check. It reads the signed
+all-time library total before and after the check, at Continue, and before and
+after confirmation; a failed, malformed or changed total prevents sending.
+The confirmation also re-reads saved progress before it opens and after it is
+accepted, so newly saved or advanced progress is not silently replaced.
+
+Before the first local send, the app checks the account and library total
+once more while holding the browser's send lock. A changed account or total
+returns to recovery; a failed or 15-second stalled read releases the lock and
+offers a retry. Leaving the page while the lock or check is pending cancels
+that attempt. A background handoff uses the confirmation check instead: the
+browser cannot hold the local send lock across the worker's sign-in and send.
+
+These checks do not make the estimate exact. An addition and deletion that
+leave the same total, Last.fm indexing delays, or a change after the final
+check can go undetected. Another device, external scrobbler or background
+import can still change the library while recovery runs, so the page warns
+against running another import at the same time.
 
 ## Getting users there
 
@@ -116,11 +152,12 @@ deployed yet opens a blank page: the router has no catch-all route
 
 ## Errors
 
-- Library unreadable (error 17 when unsigned, network, Last.fm down): "We
-  couldn't read your Last.fm history, so we can't tell what's missing. Try
+- Library unreadable (a refused signed read, network, Last.fm down): "We
+  couldn't read your Last.fm library, so we can't tell what's missing. Try
   again later." with **Try again**. Never fall back to sending everything.
 - Upload errors: the existing upload messages.
-- `trackError('recover.check', e)` for check failures.
+- Report a generic `recover.check` error rather than the original exception,
+  which may contain Last.fm request parameters.
 
 ## Telemetry
 
@@ -143,11 +180,23 @@ Playwright, with the stateful mock library (`tests/lastfmMock.js`):
 
 - Preload the mock library with part of an export's re-dated plays; the page
   reports exactly the rest as missing.
+- Paginate all-time track counts and reconcile old plays using their aggregate
+  counts without downloading the full scrobble history.
 - A library play with a differently-cased / autocorrected name still counts
   (no duplicate).
 - Repeat plays: export has 5 of a track, library 2 → 3 missing.
-- `hiddenProfile` while signed in reads fine; `recentTracksError` shows the
-  failure and no Continue.
+- Recent exact-timestamp matches are subtracted before old-play counts are
+  reconciled, so they are not counted twice.
+- Empty charts are accepted; incomplete, repeated, inconsistent, or malformed
+  pages and counts that cannot cover a recent match fail closed.
+- The result describes an estimate rather than claiming exact per-listen
+  knowledge or asserting that the whole export is present.
+- Account changes, sign-out, changed library totals and unreadable or malformed
+  totals invalidate or block the estimate, including around confirmation.
+- Progress saved or advanced by another tab while confirmation is open is
+  presented for the user's choice again.
+- `hiddenProfile` while signed in reads fine; errors reading either history
+  source show the failure and no Continue.
 - Continue lands on Choose with N selected; with saved progress, the dialog
   shows the recover note.
 - The sign-in round trip returns to `/recover`.

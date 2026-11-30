@@ -22,6 +22,11 @@ export interface StatusHandover {
   notice: string;
 }
 
+interface RecoverySendCheck {
+  userName: string;
+  libraryCount: number | null;
+}
+
 export interface RootState {
   lfmApi: LastFm;
   validScrobbles: SpotifyListen[];
@@ -43,6 +48,10 @@ export interface RootState {
   showingServerJob: boolean;
   statusHandover: StatusHandover | null;
   deferredDuplicateCheck: boolean;
+  recoverySelection: boolean;
+  recoveryUserName: string;
+  recoveryLibraryCount: number | null;
+  recoveryPendingSend: RecoverySendCheck | null;
 }
 
 export default createStore<RootState>({
@@ -152,6 +161,10 @@ export default createStore<RootState>({
     // True when "Check for duplicates" was ticked while signed out, so the
     // check runs on the chosen queue after sign-in instead.
     deferredDuplicateCheck: false,
+    recoverySelection: false,
+    recoveryUserName: '',
+    recoveryLibraryCount: null,
+    recoveryPendingSend: null,
   },
   mutations: {
     setValidScrobbles(state, tracks: SpotifyListen[]) {
@@ -210,6 +223,23 @@ export default createStore<RootState>({
     },
     setDeferredDuplicateCheck(state, on: boolean) {
       state.deferredDuplicateCheck = on;
+    },
+    setRecoverySelection(state, recovery: boolean) {
+      state.recoverySelection = recovery;
+      if (!recovery) {
+        state.recoveryUserName = '';
+        state.recoveryLibraryCount = null;
+        state.recoveryPendingSend = null;
+      }
+    },
+    setRecoveryUserName(state, userName: string) {
+      state.recoveryUserName = userName;
+    },
+    setRecoveryLibraryCount(state, count: number) {
+      state.recoveryLibraryCount = count;
+    },
+    setRecoveryPendingSend(state, check: RecoverySendCheck | null) {
+      state.recoveryPendingSend = check;
     },
     trackScrobbled(state, count = 1) {
       state.tracksScrobbled += count;
