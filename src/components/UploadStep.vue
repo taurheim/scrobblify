@@ -127,44 +127,12 @@ import LargeHistoryGate from '@/components/LargeHistoryGate.vue';
 import { IMPORT_DAILY_BUDGET } from '@/services/ScrobbleEstimate';
 import { trackEvent, trackError } from '@/services/Analytics';
 import { ACCOUNT_DATA_MESSAGE } from '@/services/StateManager';
+import {
+  classifyZip, parseSpotifyHistory, ZipContents,
+} from '@/services/SpotifyExport';
 
 function delay(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
-}
-
-interface ZipContents {
-  historyFiles: string[];
-  progressFile: { name: string; baseName: string } | null;
-  isAccountData: boolean;
-  fileCount: number;
-}
-
-/**
- * Works out what a user actually dropped, from file names alone (so it's
- * cheap: JSZip only reads the central directory until an entry is extracted).
- *
- * Patterns are anchored to the *basename*, not the full path. macOS writes an
- * AppleDouble sidecar (`__MACOSX/._<name>`) for every entry when a ZIP is
- * created or re-zipped on a Mac, so an unanchored test matched one extra
- * "history file" per real one — doubling the count, failing every sidecar in
- * JSON.parse, and telling the user half their history was missing when none
- * of it was.
- */
-function classifyZip(zip: JSZip): ZipContents {
-  const entries = Object.keys(zip.files)
-    .filter((name) => !zip.files[name].dir)
-    .map((name) => ({ name, baseName: name.split('/').pop() || name }));
-
-  return {
-    historyFiles: entries
-      .filter(({ baseName }) => /^Streaming_History_Audio_.*\.json$/.test(baseName))
-      .map(({ name }) => name),
-    progressFile: entries.find(({ baseName }) => /^scrobblify-progress.*\.json$/i.test(baseName)) || null,
-    // Spotify's default "Account data" export — requested separately from, and
-    // delivered before, the extended one, so it's easy to upload by mistake.
-    isAccountData: entries.some(({ baseName }) => /^StreamingHistory_?(music|podcast)?_?\d*\.json$/i.test(baseName)),
-    fileCount: entries.filter(({ baseName }) => !baseName.startsWith('._')).length,
-  };
 }
 
 export default defineComponent({
@@ -192,7 +160,7 @@ export default defineComponent({
       logs: [] as string[],
       stepProgress: 0,
       stepTotal: 1,
-      readyToScrobble: false,
+      readyToScrobble: this.$store.state.recoverySelection,
       showError: false,
       errorMessage: '',
       errorDetails: '',
@@ -204,6 +172,11 @@ export default defineComponent({
     progress(): number {
       return (100 * this.stepProgress) / this.stepTotal;
     },
+  },
+  mounted() {
+    if (this.$store.state.recoverySelection) {
+      this.$nextTick(() => this.chooseTracks());
+    }
   },
   methods: {
     // Large backdated imports must be acknowledged before any track is picked.
@@ -341,6 +314,8 @@ export default defineComponent({
     },
     async parseSpotifyData() {
       if (!this.selectedFile) { return; }
+      this.$store.commit('setRecoverySelection', false);
+      this.readyToScrobble = false;
 
       trackEvent('upload_parse_started', {
         file_size_bytes: this.selectedFile.size,
@@ -375,38 +350,20 @@ export default defineComponent({
 
       this.logs.push(`Found ${matchingFiles.length} audio history file(s) in ZIP.`);
 
-      // Read and parse one file at a time. Large exports can total well over
-      // 150MB of decompressed JSON; loading every file into memory at once
-      // (Promise.all) can exceed mobile Safari's memory limit and produce a
-      // corrupted/zeroed buffer, which then fails JSON.parse with an
-      // "Unrecognized token ''" error. Parsing incrementally keeps peak memory
-      // low because we only ever hold one raw file string at a time.
-      let parsedData: SpotifyListen[] = [];
-      const failedFiles: string[] = [];
-      let skippedRows = 0;
-      for (const name of matchingFiles) {
-        const shortName = name.split('/').pop() || name;
-
-        let jsonString: string;
-        try {
-          jsonString = await zip.files[name].async('string');
-        } catch (e) {
-          trackError('upload.extractFile', e, { file: shortName });
-          failedFiles.push(shortName);
-          this.logs.push(`Skipped "${shortName}" — it couldn't be read from the ZIP.`);
-          continue;
-        }
-
-        try {
-          const parsed = this.scrobblify.parseSpotifyJson(jsonString);
-          parsedData = parsedData.concat(parsed.listens);
-          skippedRows += parsed.skippedRows;
-        } catch (e) {
-          trackError('upload.parseJson', e, { file: shortName });
-          failedFiles.push(shortName);
-          this.logs.push(`Skipped "${shortName}" — its JSON is malformed or was read incompletely.`);
-        }
-      }
+      const parsedExport = await parseSpotifyHistory(
+        zip,
+        (json) => this.scrobblify.parseSpotifyJson(json),
+        (shortName, stage, error) => {
+          if (stage === 'extract') {
+            trackError('upload.extractFile', error, { file: shortName });
+            this.logs.push(`Skipped "${shortName}" — it couldn't be read from the ZIP.`);
+          } else {
+            trackError('upload.parseJson', error, { file: shortName });
+            this.logs.push(`Skipped "${shortName}" — its JSON is malformed or was read incompletely.`);
+          }
+        },
+      );
+      const { listens: parsedData, skippedRows, failedFiles } = parsedExport;
 
       // A Spotify export is split across many files, and one of them being
       // unreadable used to abandon the entire import. Salvaging the rest turns

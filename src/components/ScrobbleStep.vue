@@ -10,6 +10,9 @@
         Resuming: {{ previouslyScrobbled }} of {{ originalTotalTracks }} already scrobbled in
         earlier sessions.
       </p>
+      <v-alert v-if="recoveryStartError" type="error" class="recovery-start-error mb-4">
+        {{ recoveryStartError }}
+      </v-alert>
       <div class="final-list">
         <span v-for="(track, i) in tracksToScrobble" :key="i">
           {{ track.track }} - {{ track.artist }} @ {{ track.timestamp.toString() }}<br>
@@ -20,7 +23,8 @@
 
     <!-- Scrobbling view (active, not paused) -->
     <div v-else-if="!paused && !completed">
-      <p>Scrobbling... <b>{{ currentTrackName }}</b></p>
+      <p v-if="checkingRecoveryStart">Checking your Last.fm history…</p>
+      <p v-else>Scrobbling... <b>{{ currentTrackName }}</b></p>
       <v-progress-linear :model-value="progress" class="mb-4"></v-progress-linear>
 
       <!--
@@ -62,7 +66,7 @@
         "Download progress file", to keep it.
       </v-alert>
 
-      <v-btn variant="outlined" @click="manualPause">Pause &amp; Save</v-btn>
+      <v-btn variant="outlined" :disabled="checkingRecoveryStart" @click="manualPause">Pause &amp; Save</v-btn>
     </div>
 
     <!-- Paused view -->
@@ -308,6 +312,7 @@ const MAX_CONSECUTIVE_FAILURES = 10;
  * weeks.
  */
 const SEND_LOCK_RETRY_MS = 5 * MS_PER_SECOND;
+const RECOVERY_START_READ_TIMEOUT_MS = 15 * MS_PER_SECOND;
 
 // Progress used to be saved only when a run stopped for good or the user
 // clicked a save button, so closing or reloading the tab mid-run lost
@@ -454,6 +459,8 @@ export default defineComponent({
     return {
       scrobbling: false,
       currentTrackName: '',
+      checkingRecoveryStart: false,
+      recoveryStartError: '',
       // Tracks *processed* this session (successes + permanent failures). Also
       // the loop index / resume point, so it must count both.
       scrobbledTracks: 0,
@@ -1117,6 +1124,11 @@ export default defineComponent({
         return;
       }
       this.blockedByAuthority = false;
+      if (this.$store.state.recoveryPendingSend) {
+        this.recoveryStartError = '';
+        this.manuallyPaused = false;
+        this.leaving = false;
+      }
       const tracker = this.rateLimitTracker();
       // Defensive: a previous run that was torn down mid-stretch would
       // otherwise suppress the next `beginPacing`.
@@ -1128,6 +1140,7 @@ export default defineComponent({
       this.loopActive = true;
       // Asked again each run: the user may have changed the setting since.
       this.libraryUnreadable = false;
+      const recoveryCheck = this.$store.state.recoveryPendingSend;
       /*
         Held for the whole loop, including the gaps between tracks, so that a
         freezing tab's exclusive request cannot be granted while this tab still
@@ -1137,6 +1150,12 @@ export default defineComponent({
       */
       const releaseSendLock = await background.acquireSendLock();
       if (!releaseSendLock) {
+        this.loopActive = false;
+        if (recoveryCheck && this.$store.state.recoveryPendingSend !== recoveryCheck) {
+          this.scrobbling = false;
+          this.paused = false;
+          return;
+        }
         /*
           Another tab is already sending this queue. Both would allocate
           synthetic seconds independently and collide, and Last.fm discards a
@@ -1146,7 +1165,6 @@ export default defineComponent({
         this.pauseReason = 'Another Scrobblify tab is already scrobbling. Close it, or carry on there — running both would lose plays.';
         this.paused = true;
         this.scrobbling = true;
-        this.loopActive = false;
         /*
           Retried rather than left as a dead end. The winning tab may simply be
           closed — the browser releases a Web Lock when its context dies, but
@@ -1158,6 +1176,16 @@ export default defineComponent({
         return;
       }
       try {
+        if (recoveryCheck) {
+          if (this.$store.state.recoveryPendingSend !== recoveryCheck
+            || !await this.prepareRecoverySend()
+            || this.$store.state.recoveryPendingSend !== recoveryCheck) {
+            this.scrobbling = false;
+            this.paused = false;
+            return;
+          }
+          this.$store.commit('setRecoveryPendingSend', null);
+        }
         await this.runScrobbleLoop(tracker);
       } finally {
         this.loopActive = false;
@@ -1166,6 +1194,54 @@ export default defineComponent({
         // never drops would block every future handoff in every tab.
         releaseSendLock();
       }
+    },
+
+    async prepareRecoverySend(): Promise<boolean> {
+      const check = this.$store.state.recoveryPendingSend;
+      if (!check) { return true; }
+      const api = this.$store.state.lfmApi as LastFm;
+      const stillCurrent = () => this.$store.state.recoveryPendingSend === check;
+      const returnToRecovery = async (reason: string): Promise<boolean> => {
+        await this.$router.replace({ name: 'recover', query: { [reason]: '1' } });
+        return false;
+      };
+      if (!api.matchesStoredSession(check.userName)) {
+        return returnToRecovery('account_changed');
+      }
+      this.checkingRecoveryStart = true;
+      let timer = 0;
+      let libraryCount: number;
+      try {
+        const timeout = new Promise<never>((_resolve, reject) => {
+          timer = window.setTimeout(
+            () => reject(new Error('Recovery library check timed out')),
+            RECOVERY_START_READ_TIMEOUT_MS,
+          );
+        });
+        libraryCount = await Promise.race([api.getLibraryCount(), timeout]);
+      } catch {
+        if (!stillCurrent()) { return false; }
+        if (!api.matchesStoredSession(check.userName)) {
+          return returnToRecovery('account_changed');
+        }
+        trackError('recover.check', new Error('Last.fm library could not be read'));
+        this.recoveryStartError = "Couldn't recheck your Last.fm history. Please try again.";
+        return false;
+      } finally {
+        window.clearTimeout(timer);
+        this.checkingRecoveryStart = false;
+      }
+      if (!stillCurrent()) { return false; }
+      if (!api.matchesStoredSession(check.userName)) {
+        return returnToRecovery('account_changed');
+      }
+      if (libraryCount !== check.libraryCount) {
+        return returnToRecovery('history_changed');
+      }
+      if (this.handoffHalted || this.sendingBlocked || this.manuallyPaused || this.leaving) {
+        return false;
+      }
+      return true;
     },
 
     /**

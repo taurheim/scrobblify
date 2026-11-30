@@ -1,4 +1,5 @@
 import Scrobble from '@/models/Scrobble';
+import { LibraryTrackCount } from '@/models/LibraryTrackCount';
 // The wire protocol lives in `src/shared` because the background scrobbling
 // worker runs the exact same signing and response parsing on Cloudflare
 // Workers. Anything here that describes how Last.fm behaves belongs there, not
@@ -12,6 +13,47 @@ const LFM_AUTH_CALLBACK = 'https://savas.ca/scrobblify/scrobble';
 // server's mock instead of Last.fm, which makes sign-in clickable end to end
 // without a real account. `undefined` in a production build — see vue.config.js.
 const LFM_AUTH_BASE = process.env.VUE_APP_LASTFM_AUTH_BASE || 'https://www.last.fm/api/auth/';
+
+interface PageMetadata {
+  page: number;
+  perPage: number;
+  total: number;
+  totalPages: number;
+}
+
+function nonnegativeInteger(value: unknown): number {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) {
+    return NaN;
+  }
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : NaN;
+}
+
+function paginationMetadata(attr: any, requestedPage: number): PageMetadata {
+  const page = nonnegativeInteger(attr && attr.page);
+  const perPage = nonnegativeInteger(attr && attr.perPage);
+  const total = nonnegativeInteger(attr && attr.total);
+  const totalPages = nonnegativeInteger(attr && attr.totalPages);
+  if (![page, perPage, total, totalPages].every(Number.isSafeInteger)
+    || page !== requestedPage || perPage < 1
+    || (total === 0 ? totalPages > 1 : totalPages !== Math.ceil(total / perPage))
+    || requestedPage > Math.max(totalPages, 1)) {
+    throw new Error('Last.fm returned invalid pagination.');
+  }
+  return {
+    page, perPage, total, totalPages,
+  };
+}
+
+function samePagination(first: PageMetadata, next: PageMetadata): boolean {
+  return first.perPage === next.perPage && first.total === next.total
+    && first.totalPages === next.totalPages;
+}
+
+function rowsFrom(raw: any): any[] {
+  if (Array.isArray(raw)) { return raw; }
+  return raw == null ? [] : [raw];
+}
 
 /** Outcome of a single track.scrobble call, as reported by Last.fm itself. */
 export interface ScrobbleResult {
@@ -123,6 +165,28 @@ export default class LastFm {
   public loadStoredUser() {
     this.setUserAuthKey(localStorage.getItem(this.USER_AUTH_KEY_LOCALSTORAGE_KEY));
     this.setUserName(localStorage.getItem(this.USER_NAME_LOCALSTORAGE_KEY));
+  }
+
+  /** Refresh both values, including a sign-out in another tab. */
+  public reloadStoredSession() {
+    const key = localStorage.getItem(this.USER_AUTH_KEY_LOCALSTORAGE_KEY);
+    const name = localStorage.getItem(this.USER_NAME_LOCALSTORAGE_KEY);
+    this.userAuthKey = key || null;
+    this.userName = name || null;
+  }
+
+  /** A recovery result is usable only with the session that checked it. */
+  public matchesStoredSession(userName: string): boolean {
+    try {
+      const storedName = localStorage.getItem(this.USER_NAME_LOCALSTORAGE_KEY);
+      const storedKey = localStorage.getItem(this.USER_AUTH_KEY_LOCALSTORAGE_KEY);
+      return !!userName && !!this.userName && !!this.userAuthKey
+        && !!storedName && storedName.toLowerCase() === userName.toLowerCase()
+        && this.userName.toLowerCase() === userName.toLowerCase()
+        && storedKey === this.userAuthKey;
+    } catch {
+      return false;
+    }
   }
 
   /*
@@ -277,6 +341,7 @@ export default class LastFm {
     from: Date,
     to: Date,
     onProgress?: (fetched: number, total: number) => void,
+    options?: { requireComplete?: boolean },
   ): Promise<Scrobble[]> {
     if (this.userName === null) {
       throw new Error('Couldn\'t find username');
@@ -284,59 +349,146 @@ export default class LastFm {
 
     const PAGE_SIZE = 1000;
     const allScrobbles: Scrobble[] = [];
-
-    // First request to get total count and first page
-    const firstParams: {[key: string]: string} = {
+    const seen = new Set<string>();
+    let firstMetadata: PageMetadata | null = null;
+    let totalPages = 0;
+    let total = 0;
+    const requestPage = (page: number) => this.readRecentTracks({
       method: 'user.getrecenttracks',
-      user: this.userName,
+      user: this.userName as string,
       from: LastFm.dateToSecondsString(from, 'floor'),
       to: LastFm.dateToSecondsString(to, 'ceil'),
       limit: PAGE_SIZE.toString(),
-      page: '1',
-    };
-    const firstResponse = await this.readRecentTracks(firstParams);
-    const attr = firstResponse.recenttracks['@attr'];
-    const totalPages = parseInt(attr.totalPages, 10);
-    const total = parseInt(attr.total, 10);
-
-    const firstTracks = firstResponse.recenttracks.track;
-    if (Array.isArray(firstTracks)) {
-      for (const track of firstTracks) {
-        if (track.date) {
-          allScrobbles.push(this.trackToScrobble(track));
+      page: String(page),
+    });
+    const addPage = (response: any, page: number) => {
+      const recentTracks = response && response.recenttracks;
+      if (!recentTracks) { throw new Error('Last.fm returned invalid recent history.'); }
+      const attr = recentTracks['@attr'];
+      if (options?.requireComplete) {
+        const metadata = paginationMetadata(attr, page);
+        if (firstMetadata && !samePagination(firstMetadata, metadata)) {
+          throw new Error('Last.fm recent history changed while it was read.');
         }
+        firstMetadata = firstMetadata || metadata;
+        totalPages = metadata.totalPages;
+        total = metadata.total;
+      } else if (page === 1) {
+        totalPages = parseInt(attr.totalPages, 10);
+        total = parseInt(attr.total, 10);
       }
-    }
 
-    if (onProgress) {
-      onProgress(allScrobbles.length, total);
-    }
-
-    // Fetch remaining pages sequentially (respects rate buffer in makeRequest)
-    for (let page = 2; page <= totalPages; page++) {
-      const params: {[key: string]: string} = {
-        method: 'user.getrecenttracks',
-        user: this.userName,
-        from: LastFm.dateToSecondsString(from, 'floor'),
-        to: LastFm.dateToSecondsString(to, 'ceil'),
-        limit: PAGE_SIZE.toString(),
-        page: page.toString(),
-      };
-      const response = await this.readRecentTracks(params);
-      const tracks = response.recenttracks.track;
-      if (Array.isArray(tracks)) {
-        for (const track of tracks) {
-          if (track.date) {
-            allScrobbles.push(this.trackToScrobble(track));
+      for (const track of rowsFrom(recentTracks.track)) {
+        if (!track || !track.date) {
+          if (options?.requireComplete
+            && !(track && track['@attr'] && track['@attr'].nowplaying === 'true')) {
+            throw new Error('Last.fm returned an invalid recent-history play.');
           }
+          continue;
         }
+        if (options?.requireComplete) {
+          const timestamp = nonnegativeInteger(track.date.uts);
+          if (typeof track.name !== 'string' || !track.name.trim()
+            || !track.artist || typeof track.artist['#text'] !== 'string' || !track.artist['#text'].trim()
+            || !Number.isSafeInteger(timestamp) || !Number.isFinite(new Date(timestamp * 1000).getTime())) {
+            throw new Error('Last.fm returned an invalid recent-history play.');
+          }
+          const key = JSON.stringify([track.artist['#text'].toLowerCase(), track.name.toLowerCase(), timestamp]);
+          if (seen.has(key)) {
+            throw new Error('Last.fm repeated a recent-history play.');
+          }
+          seen.add(key);
+        }
+        allScrobbles.push(this.trackToScrobble(track));
       }
-      if (onProgress) {
-        onProgress(allScrobbles.length, total);
-      }
+      onProgress?.(allScrobbles.length, total);
+    };
+
+    addPage(await requestPage(1), 1);
+    for (let page = 2; page <= totalPages; page++) {
+      addPage(await requestPage(page), page);
+    }
+    if (options?.requireComplete && allScrobbles.length !== total) {
+      throw new Error('Last.fm returned incomplete recent history.');
+    }
+    return allScrobbles;
+  }
+
+  /**
+   * Fetch all-time per-track play counts using Last.fm's paginated top tracks.
+   * This avoids downloading every individual play when only counts are needed.
+   */
+  public async getAllTimeTrackCounts(
+    onProgress?: (page: number, totalPages: number) => void,
+  ): Promise<LibraryTrackCount[]> {
+    const { userName } = this;
+    if (!userName || !this.userAuthKey) {
+      throw new Error('Not authenticated.');
     }
 
-    return allScrobbles;
+    const pageSize = 200;
+    const requestPage = (page: number) => this.makeRequest('GET', {
+      method: 'user.gettoptracks',
+      user: userName,
+      period: 'overall',
+      limit: String(pageSize),
+      page: String(page),
+    }, true);
+    const seen = new Set<string>();
+    const parsePage = (response: any, page: number) => {
+      const topTracks = response && response.toptracks;
+      const metadata = paginationMetadata(topTracks && topTracks['@attr'], page);
+      const rows = rowsFrom(topTracks && topTracks.track);
+      const expectedRows = Math.max(0, Math.min(metadata.perPage, metadata.total - (page - 1) * metadata.perPage));
+      if (rows.length !== expectedRows) {
+        throw new Error('Last.fm returned incomplete top-track pagination.');
+      }
+      const counts = rows.map((row: any) => {
+        const artist = row.artist && row.artist.name;
+        const track = row.name;
+        const playCount = nonnegativeInteger(row.playcount);
+        if (typeof artist !== 'string' || !artist.trim() || typeof track !== 'string' || !track.trim()
+          || !Number.isSafeInteger(playCount)) {
+          throw new Error('Last.fm returned an invalid top-track count.');
+        }
+        const key = JSON.stringify([artist.toLowerCase(), track.toLowerCase()]);
+        if (seen.has(key)) { throw new Error('Last.fm repeated a top track.'); }
+        seen.add(key);
+        return { artist, track, playCount };
+      });
+      return { metadata, counts };
+    };
+
+    const firstPage = parsePage(await requestPage(1), 1);
+    const result = [...firstPage.counts];
+    onProgress?.(1, firstPage.metadata.totalPages);
+    for (let page = 2; page <= firstPage.metadata.totalPages; page++) {
+      const nextPage = parsePage(await requestPage(page), page);
+      if (!samePagination(firstPage.metadata, nextPage.metadata)) {
+        throw new Error('Last.fm returned incomplete top-track pagination.');
+      }
+      result.push(...nextPage.counts);
+      onProgress?.(page, firstPage.metadata.totalPages);
+    }
+    return result;
+  }
+
+  /** Total stored plays, used to detect changes while a recovery estimate is open. */
+  public async getLibraryCount(): Promise<number> {
+    if (!this.userName) {
+      throw new Error('Couldn\'t find username');
+    }
+    const response = await this.readRecentTracks({
+      method: 'user.getrecenttracks',
+      user: this.userName,
+      limit: '1',
+    });
+    const attr = response && response.recenttracks && response.recenttracks['@attr'];
+    const total = nonnegativeInteger(attr && attr.total);
+    if (!Number.isSafeInteger(total)) {
+      throw new Error('Last.fm did not report a valid scrobble count');
+    }
+    return total;
   }
 
   /**

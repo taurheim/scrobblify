@@ -3,6 +3,19 @@
     <v-card v-if="stage === 'choice'" class="scrobble-confirm text-left">
       <v-card-title>Scrobble {{ trackCount.toLocaleString() }} tracks?</v-card-title>
       <v-card-text class="pt-2">
+        <p v-if="recoverySelection" class="mb-4">
+          This is an estimate. Another import could add plays after the check and cause duplicates,
+          so don't run both at once.
+        </p>
+        <v-alert
+          v-if="savedProgress && recoverySelection"
+          class="saved-progress-warning mb-4"
+          type="warning"
+          variant="tonal"
+        >
+          Starting over replaces your saved progress. This check may not include all tracks
+          in your saved progress.
+        </v-alert>
         <server-choice :count="trackCount" :show-date-note="hasReTagged" @server="chooseServer" @local="chooseLocal" />
       </v-card-text>
       <v-card-actions>
@@ -14,6 +27,10 @@
       <v-card-title>Scrobble {{ trackCount.toLocaleString() }} tracks?</v-card-title>
 
       <v-card-text class="pt-2">
+        <p v-if="recoverySelection" class="mb-4">
+          This is an estimate. Another import could add plays after the check and cause duplicates,
+          so don't run both at once.
+        </p>
         <!--
           There is one saved-progress slot, and the new run's first save
           replaces it. The next resume would then start from this run's count
@@ -30,6 +47,9 @@
             {{ savedProgress.total.toLocaleString() }} tracks scrobbled)</template>.</strong>
           Starting over replaces it, and tracks it already sent may be scrobbled
           again. Resume it instead to carry on where you left off.
+          <p v-if="recoverySelection" class="mb-0 mt-2">
+            This check may not include all tracks in your saved progress.
+          </p>
         </v-alert>
         <p v-if="estimate.todayCount === 0" class="scrobble-estimate">
           This import has already used today's share of Last.fm's daily cap, so scrobbling can
@@ -101,6 +121,8 @@ export default defineComponent({
     backgroundTrackLimit: { type: Number, default: 0 },
     /** Saved progress the new run would replace; `total` is 0 when it couldn't be read. */
     savedProgress: { type: Object as PropType<SavedProgressSummary | null>, default: null },
+    /** The selected plays were reconciled from the user's export and library. */
+    recoverySelection: { type: Boolean, default: false },
     /** Some of the selected plays are moved to today ("Scrobble tracks older than 2 weeks"). */
     hasReTagged: { type: Boolean, default: false },
     /** Every selected play is moved to today. */

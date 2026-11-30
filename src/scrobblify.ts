@@ -3,8 +3,11 @@ import LastFm from '@/api/LastFm';
 import SpotifyListen from '@/models/SpotifyListen';
 import StringSimilarity from 'string-similarity';
 import store from '@/store';
+import { sameTrack, TRACK_MATCH_THRESHOLD } from '@/services/TrackMatching';
 
 type DuplicateProgress = (message: string, pagesLoaded: number, totalPages: number) => void;
+
+export const DUPLICATE_CONFLICT_BUFFER_MS = 3.5 * 60 * 1000;
 
 /** What the duplicate filter needs to know about a play. */
 interface CheckedPlay {
@@ -12,6 +15,16 @@ interface CheckedPlay {
   artist: string;
   timeMs: number;
   reTagged: boolean;
+}
+
+export interface DuplicateMatch<T> {
+  play: T;
+  existing: Scrobble;
+}
+
+interface DuplicateMatchOptions {
+  consumeMatches?: boolean;
+  caseInsensitive?: boolean;
 }
 
 export default class Scrobblify {
@@ -24,7 +37,7 @@ export default class Scrobblify {
 
   private DAYS_TO_MS = 86400000;
 
-  private CONFLICT_BUFFER_TIME_MS = 3.5 * this.MINUTES_TO_MS;
+  private CONFLICT_BUFFER_TIME_MS = DUPLICATE_CONFLICT_BUFFER_MS;
 
   private RETROACTIVE_SCROBBLE_LIMIT_MS = 14 * this.DAYS_TO_MS;
 
@@ -37,20 +50,15 @@ export default class Scrobblify {
   }
 
   public async isAlreadyScrobbled(proposedScrobble: Scrobble): Promise<boolean> {
-    // Dice coefficient for track names
-    const SAME_IF_COEFFICIENT_ABOVE = 0.9;
     const checkFrom = new Date(proposedScrobble.timestamp.getTime() - this.CONFLICT_BUFFER_TIME_MS);
     const checkTo = new Date(proposedScrobble.timestamp.getTime() + this.CONFLICT_BUFFER_TIME_MS);
 
     const scrobbledPlays = await this.lfmApi.getPlaysInTimeRange(checkFrom, checkTo);
 
-    const wasScrobbled = scrobbledPlays.some((scrobbledPlay: Scrobble) => {
-      const trackNameSimilarity = StringSimilarity.compareTwoStrings(proposedScrobble.track, scrobbledPlay.track);
-      return (
-        scrobbledPlay.artist === proposedScrobble.artist
-        && trackNameSimilarity > SAME_IF_COEFFICIENT_ABOVE
-      );
-    });
+    const wasScrobbled = scrobbledPlays.some((scrobbledPlay: Scrobble) => (
+      scrobbledPlay.artist === proposedScrobble.artist
+      && StringSimilarity.compareTwoStrings(proposedScrobble.track, scrobbledPlay.track) > TRACK_MATCH_THRESHOLD
+    ));
 
     return wasScrobbled;
   }
@@ -63,13 +71,19 @@ export default class Scrobblify {
   public async filterDuplicates(
     listens: SpotifyListen[],
     onProgress?: DuplicateProgress,
-  ): Promise<{ unique: SpotifyListen[], duplicateCount: number }> {
+    existingScrobbles?: Scrobble[],
+    options: DuplicateMatchOptions = {},
+  ): Promise<{
+    unique: SpotifyListen[];
+    duplicateCount: number;
+    duplicateMatches: DuplicateMatch<SpotifyListen>[];
+  }> {
     return this.dropAlreadyScrobbled(listens, (listen) => ({
       track: listen.trackName,
       artist: listen.artistName,
       timeMs: listen.listenDate.getTime(),
       reTagged: listen.reTagged,
-    }), onProgress);
+    }), onProgress, existingScrobbles, options);
   }
 
   /**
@@ -93,12 +107,12 @@ export default class Scrobblify {
     plays: T[],
     describe: (play: T) => CheckedPlay,
     onProgress?: DuplicateProgress,
-  ): Promise<{ unique: T[], duplicateCount: number }> {
+    existingScrobbles?: Scrobble[],
+    options: DuplicateMatchOptions = {},
+  ): Promise<{ unique: T[], duplicateCount: number, duplicateMatches: DuplicateMatch<T>[] }> {
     if (plays.length === 0) {
-      return { unique: [], duplicateCount: 0 };
+      return { unique: [], duplicateCount: 0, duplicateMatches: [] };
     }
-
-    const SAME_IF_COEFFICIENT_ABOVE = 0.9;
 
     // Re-tagged plays carry provisional timestamps that are discarded and
     // re-allocated at send time, so matching them against real history compares
@@ -113,7 +127,7 @@ export default class Scrobblify {
     const described = plays.map(describe);
     const checkable = described.filter((play) => !play.reTagged);
     if (checkable.length === 0) {
-      return { unique: plays, duplicateCount: 0 };
+      return { unique: plays, duplicateCount: 0, duplicateMatches: [] };
     }
 
     // Determine the date range of the Spotify data (with buffer).
@@ -134,7 +148,7 @@ export default class Scrobblify {
     const maxTime = maxTimestamp + this.CONFLICT_BUFFER_TIME_MS;
 
     // Bulk-fetch all existing scrobbles in that range
-    const existingScrobbles = await this.lfmApi.getAllScrobblesInRange(
+    const history = existingScrobbles || await this.lfmApi.getAllScrobblesInRange(
       new Date(minTime),
       new Date(maxTime),
       (fetched, total) => {
@@ -152,7 +166,7 @@ export default class Scrobblify {
 
     // Build a lookup index keyed by artist (lowercased) for fast matching
     const scrobblesByArtist = new Map<string, Scrobble[]>();
-    for (const scrobble of existingScrobbles) {
+    for (const scrobble of history) {
       const key = scrobble.artist.toLowerCase();
       let list = scrobblesByArtist.get(key);
       if (!list) {
@@ -162,8 +176,13 @@ export default class Scrobblify {
       list.push(scrobble);
     }
 
+    if (options.consumeMatches) {
+      return this.matchDistinctHistory(plays, described, scrobblesByArtist, options);
+    }
+
     // Filter locally
     let duplicateCount = 0;
+    const duplicateMatches: DuplicateMatch<T>[] = [];
     const unique = plays.filter((_, i) => {
       const play = described[i];
       if (play.reTagged) {
@@ -176,22 +195,102 @@ export default class Scrobblify {
       }
 
       const listenTime = play.timeMs;
-      const isDuplicate = candidates.some((existing) => {
+      const match = candidates.find((existing) => {
         const timeDiff = Math.abs(existing.timestamp.getTime() - listenTime);
         if (timeDiff > this.CONFLICT_BUFFER_TIME_MS) {
           return false;
         }
-        const similarity = StringSimilarity.compareTwoStrings(play.track, existing.track);
-        return similarity > SAME_IF_COEFFICIENT_ABOVE;
+        return options.caseInsensitive
+          ? sameTrack(play.artist, play.track, existing.artist, existing.track)
+          : StringSimilarity.compareTwoStrings(play.track, existing.track) > TRACK_MATCH_THRESHOLD;
       });
 
-      if (isDuplicate) {
+      if (match) {
         duplicateCount++;
+        duplicateMatches.push({ play: plays[i], existing: match });
       }
-      return !isDuplicate;
+      return !match;
     });
 
-    return { unique, duplicateCount };
+    return { unique, duplicateCount, duplicateMatches };
+  }
+
+  private matchDistinctHistory<T>(
+    plays: T[],
+    described: CheckedPlay[],
+    scrobblesByArtist: Map<string, Scrobble[]>,
+    options: DuplicateMatchOptions,
+  ): { unique: T[], duplicateCount: number, duplicateMatches: DuplicateMatch<T>[] } {
+    scrobblesByArtist.forEach((list) => {
+      list.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
+    });
+    const owners = new Map<Scrobble, number>();
+    const matches = new Map<number, Scrobble>();
+
+    described.forEach((play, index) => {
+      if (play.reTagged) { return; }
+      const queue = [index];
+      const seenPlays = new Set(queue);
+      const seenHistory = new Set<Scrobble>();
+      const parents = new Map<number, { play: number; history: Scrobble }>();
+      let endPlay = -1;
+      let endHistory: Scrobble | undefined;
+
+      for (let cursor = 0; cursor < queue.length && !endHistory; cursor++) {
+        const currentIndex = queue[cursor];
+        const current = described[currentIndex];
+        const candidates = scrobblesByArtist.get(current.artist.toLowerCase()) || [];
+        const earliest = current.timeMs - this.CONFLICT_BUFFER_TIME_MS;
+        const latest = current.timeMs + this.CONFLICT_BUFFER_TIME_MS;
+        let low = 0;
+        let high = candidates.length;
+        while (low < high) {
+          const middle = Math.floor((low + high) / 2);
+          if (candidates[middle].timestamp.getTime() < earliest) { low = middle + 1; } else { high = middle; }
+        }
+        for (let i = low; i < candidates.length; i++) {
+          const existing = candidates[i];
+          if (existing.timestamp.getTime() > latest) { break; }
+          if (seenHistory.has(existing)) { continue; }
+          const titleMatches = options.caseInsensitive
+            ? sameTrack(current.artist, current.track, existing.artist, existing.track)
+            : StringSimilarity.compareTwoStrings(current.track, existing.track) > TRACK_MATCH_THRESHOLD;
+          if (!titleMatches) { continue; }
+          seenHistory.add(existing);
+          const owner = owners.get(existing);
+          if (owner === undefined) {
+            endPlay = currentIndex;
+            endHistory = existing;
+            break;
+          }
+          if (!seenPlays.has(owner)) {
+            seenPlays.add(owner);
+            parents.set(owner, { play: currentIndex, history: existing });
+            queue.push(owner);
+          }
+        }
+      }
+
+      if (!endHistory) { return; }
+      let assignedPlay = endPlay;
+      let assignedHistory = endHistory;
+      for (;;) {
+        owners.set(assignedHistory, assignedPlay);
+        matches.set(assignedPlay, assignedHistory);
+        const parent = parents.get(assignedPlay);
+        if (!parent) { break; }
+        assignedPlay = parent.play;
+        assignedHistory = parent.history;
+      }
+    });
+
+    const unique: T[] = [];
+    const duplicateMatches: DuplicateMatch<T>[] = [];
+    plays.forEach((play, index) => {
+      const existing = matches.get(index);
+      if (existing) { duplicateMatches.push({ play, existing }); } else { unique.push(play); }
+    });
+    return { unique, duplicateCount: duplicateMatches.length, duplicateMatches };
   }
 
   /*

@@ -17,6 +17,15 @@ export interface MockLibrary {
   hiddenProfile: boolean;
   /** Every `user.getrecenttracks` fails with this Last.fm error code (0 = off). */
   recentTracksError: number;
+  /** Every `user.gettoptracks` fails with this Last.fm error code (0 = off). */
+  topTracksError: number;
+  /** Requests received by the mock API, including page and signing metadata. */
+  requests: Array<{
+    method: string;
+    page: string;
+    period: string | null;
+    signed: boolean;
+  }>;
   add(play: MockPlay): void;
   countOnDay(uts: number): number;
 }
@@ -30,6 +39,7 @@ export interface MockResponse {
 export interface MockLibraryOptions {
   hiddenProfile?: boolean;
   recentTracksError?: number;
+  topTracksError?: number;
 }
 
 export function interceptLastFm(
