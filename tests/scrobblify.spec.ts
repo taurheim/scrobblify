@@ -5152,6 +5152,31 @@ test.describe('Import robustness', () => {
     await expect(page.locator('text=could be read')).toHaveCount(0);
   });
 
+  test('plays Spotify marked Unknown Track / Unknown Artist are not imported', async ({ page }) => {
+    // Regression for #190: Last.fm answers a scrobble for Spotify's Unknown
+    // Track / Unknown Artist pair `accepted` and then keeps nothing, so the
+    // import promised plays that could never appear in the library. A row that
+    // names only one side is left alone — it may still be a real play.
+    await goToUploadStep(page);
+
+    await uploadZip(page, await makeZip({
+      'Streaming_History_Audio_2024_0.json': JSON.stringify([
+        play('Bohemian Rhapsody', 'Queen', '2024-01-15T10:30:00Z'),
+        play('Unknown Track', 'Unknown Artist', '2024-01-15T10:33:00Z'),
+        play('Unknown Track', 'Unknown Artist', '2024-01-15T10:36:00Z'),
+        play('Local Demo', 'Unknown Artist', '2024-01-15T10:39:00Z'),
+        play('Unknown Track', 'Queen', '2024-01-15T10:42:00Z'),
+        play('Yesterday', 'The Beatles', '2024-01-15T10:45:00Z'),
+      ]),
+    }));
+
+    await page.locator('label:has-text("Scrobble tracks older than 2 weeks")').click();
+    await page.locator('button:has-text("Find tracks")').click();
+
+    await expect(page.locator('text=Found 4 plays')).toBeVisible({ timeout: 15000 });
+    await expect(page.locator('text=Skipped 2 plays with no usable artist, track or date.')).toBeVisible();
+  });
+
   test('a ZIP where every history file is unreadable still reports an error', async ({ page }) => {
     await goToUploadStep(page);
 
