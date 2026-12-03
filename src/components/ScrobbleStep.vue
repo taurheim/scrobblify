@@ -51,7 +51,10 @@
           ({{ failedTracks.length }} failed)
         </div>
         <div>Recent: {{ burstCount }} / {{ burstLimit }} in the last 10 minutes</div>
-        <div v-if="storedToday !== null">Today on Last.fm (UTC): {{ storedToday }} / {{ dailyCap }}</div>
+        <div v-if="libraryBlocked && sentTodayBlind !== null">
+          Sent today (UTC): {{ sentTodayBlind }} / {{ blindDailyTarget }}
+        </div>
+        <div v-else-if="storedToday !== null">Today on Last.fm (UTC): {{ storedToday }} / {{ dailyCap }}</div>
       </v-card>
 
       <v-alert
@@ -221,10 +224,13 @@ import ErrorDialog from '@/components/ErrorDialog.vue';
 import { trackEvent, trackError } from '@/services/Analytics';
 import RateLimitTracker from '@/services/RateLimitTracker';
 import {
+  BLIND_DAILY_TARGET,
   LASTFM_DAILY_CAP,
   OWN_LISTENING_HEADROOM,
+  blindUsage,
   importBudget,
   nextUtcDayStartSec,
+  sentWhileReadsRefused,
   utcDayStartSec,
 } from '@/shared/lastfm/dailyCap';
 import { canCompress } from '@/services/BackgroundScrobbling';
@@ -479,6 +485,13 @@ export default defineComponent({
       // blip, so the plays are no longer described as "being checked" and are
       // not read again until the next run.
       libraryUnreadable: false,
+      // Last.fm refused the read with error 33: the app's API key needs Pro
+      // for any read, whoever the user is. Scrobbling still works and what is
+      // sent lands, so accepted plays count as scrobbled without a read-back,
+      // and the day's budget is counted from this browser's own sends.
+      libraryBlocked: false,
+      // Plays counted as scrobbled without being read back, this session.
+      assumedTracks: 0,
       // High-water mark of the send-time timestamp allocator for re-tagged
       // plays. Persisted so a resume cannot reuse an earlier run's seconds.
       reTagCursorSec: 0,
@@ -564,6 +577,7 @@ export default defineComponent({
       dailyCount: 0,
       burstLimit: 0,
       dailyCap: LASTFM_DAILY_CAP,
+      blindDailyTarget: BLIND_DAILY_TARGET,
       rateLimitPauseCount: 0,
       firstRateLimitAtMs: null as number | null,
       failedTracks: [] as Array<{ track: Scrobble; error: string }>,
@@ -656,6 +670,10 @@ export default defineComponent({
     storedToday(): number | null {
       const today = utcDayStartSec(Math.floor(Date.now() / MS_PER_SECOND));
       return today in this.dayStored ? this.dayStored[today] : null;
+    },
+    /** While blind, what this browser has sent today, against the blind target. */
+    sentTodayBlind(): number | null {
+      return this.storedToday === null ? null : Math.max(0, this.storedToday - blindUsage(0));
     },
     progress(): number {
       return (100 * this.scrobbledTracks) / this.tracksToScrobble.length;
@@ -847,6 +865,8 @@ export default defineComponent({
         failed_tracks: this.failedTracks.length,
         unconfirmed_tracks: this.pending.length,
         library_unreadable: this.libraryUnreadable,
+        library_blocked: this.libraryBlocked,
+        assumed_tracks: this.assumedTracks,
         not_stored_tracks: this.droppedTracks,
         is_resumed: this.isResumed,
         previously_scrobbled: this.previouslyScrobbled,
@@ -882,10 +902,13 @@ export default defineComponent({
       if (stored === null) {
         // The library can't be read (network, private profile). Fall back to
         // what this browser itself sent that day, which misses the user's own
-        // listening but is the best floor available.
+        // listening but is the best floor available. When no read can work at
+        // all (error 33), that is all there will be, so it carries the wider
+        // blind margin (BLIND_DAILY_TARGET).
+        const sent = tracker.countSince(daySec * MS_PER_SECOND);
         stored = Math.max(
           this.dayStored[daySec] || 0,
-          tracker.countSince(daySec * MS_PER_SECOND),
+          this.libraryBlocked ? blindUsage(sent) : sent,
         );
       }
       this.dayStored = { ...this.dayStored, [daySec]: stored };
@@ -903,6 +926,29 @@ export default defineComponent({
       if (LastFm.isLoginRequiredError(e)) {
         this.libraryUnreadable = true;
       }
+      if (LastFm.isProRequiredError(e)) {
+        this.libraryUnreadable = true;
+        this.libraryBlocked = true;
+        // The day counts read so far may be real ones; any day not read yet
+        // is counted blind from here on.
+        this.assumePendingStored();
+      }
+    },
+
+    /**
+     * Counts unconfirmed plays as scrobbled without reading them back. Only
+     * for error 33, where no read can work but what is sent lands: checked
+     * against users' public libraries when it started (2026-12-01).
+     */
+    assumePendingStored() {
+      if (this.pending.length === 0) {
+        return;
+      }
+      const count = this.pending.length;
+      this.pending.splice(0, count);
+      this.confirmedTracks += count;
+      this.assumedTracks += count;
+      this.$store.commit('trackScrobbled', count);
     },
 
     /**
@@ -964,6 +1010,10 @@ export default defineComponent({
      * full, and the run must stop rather than keep sending into it.
      */
     async verifyPending(api: LastFm): Promise<boolean> {
+      if (this.libraryBlocked) {
+        this.assumePendingStored();
+        return false;
+      }
       if (this.pending.length === 0 || this.libraryUnreadable) {
         return false;
       }
@@ -1003,10 +1053,21 @@ export default defineComponent({
       for (const daySec of missingDays) {
         await this.refreshStored(api, tracker, daySec);
       }
-      const lost = missing.filter((p) => this.dayStored[utcDayStartSec(p.timestampSec)] >= LASTFM_DAILY_CAP);
-      const lagging = missing.filter((p) => !lost.includes(p));
+      const restoredPending: Set<PendingScrobble> = (this as any)._restoredPending || new Set();
+      // Re-sending one of these could only duplicate it (see `sentWhileReadsRefused`).
+      const sentBlind = (p: PendingScrobble) => p.scrobble.reTagged && restoredPending.has(p)
+        && sentWhileReadsRefused(p.timestampSec);
+      const full = (p: PendingScrobble) => this.dayStored[utcDayStartSec(p.timestampSec)] >= LASTFM_DAILY_CAP;
+      const lost = missing.filter((p) => full(p) && !sentBlind(p));
+      const assumed = missing.filter((p) => full(p) && sentBlind(p));
+      const lagging = missing.filter((p) => !full(p));
       // The loop is awaiting this, so nothing was added to `pending` meanwhile.
       this.pending.splice(0, batch.length, ...lagging);
+      if (assumed.length > 0) {
+        this.confirmedTracks += assumed.length;
+        this.assumedTracks += assumed.length;
+        this.$store.commit('trackScrobbled', assumed.length);
+      }
       if (lost.length === 0) {
         return false;
       }
@@ -1042,9 +1103,11 @@ export default defineComponent({
       const nowMs = Date.now();
       const resetMs = nextUtcDayStartSec(Math.floor(nowMs / MS_PER_SECOND)) * MS_PER_SECOND;
       const resetAt = new Date(resetMs).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      const margin = this.libraryBlocked
+        ? ` Last.fm isn't letting Scrobblify read your listening right now, so it stops at ${BLIND_DAILY_TARGET} to leave room for your own plays today.`
+        : ` Scrobblify stops ${OWN_LISTENING_HEADROOM} short so your own plays today still count.`;
       return `Last.fm keeps at most ${LASTFM_DAILY_CAP} scrobbles a day, your own listening included,`
-        + ` and silently throws away the rest. Scrobblify stops ${OWN_LISTENING_HEADROOM} short so your own`
-        + ' plays today still count. The day resets at midnight UTC: come back after'
+        + ` and silently throws away the rest.${margin} The day resets at midnight UTC: come back after`
         + ` ${resetAt} (in ${formatDuration(resetMs - nowMs)}) to continue where you left off${this.backgroundHint()}.`;
     },
 
@@ -1138,8 +1201,10 @@ export default defineComponent({
       // paused view keeps rendering. This tracks whether the send loop is
       // actually executing, which is what a handoff has to wait for.
       this.loopActive = true;
-      // Asked again each run: the user may have changed the setting since.
+      // Asked again each run: the user may have changed the setting since, and
+      // the API key's owner may have subscribed to Pro.
       this.libraryUnreadable = false;
+      this.libraryBlocked = false;
       const recoveryCheck = this.$store.state.recoveryPendingSend;
       /*
         Held for the whole loop, including the gaps between tracks, so that a
@@ -1450,6 +1515,9 @@ export default defineComponent({
       const restored = this.$store.state.pendingVerification as PendingScrobble[];
       if (restored.length > 0) {
         this.pending.push(...restored);
+        // Sent by an earlier run, which may have sent them while Last.fm
+        // refused every read (see `sentWhileReadsRefused`).
+        (this as any)._restoredPending = new Set(restored);
         this.$store.commit('setPendingVerification', []);
       }
       /*
@@ -2033,6 +2101,13 @@ export default defineComponent({
               this.failedTracks.push({ track, error: reason });
               consecutiveFailures++;
             }
+          } else if (this.libraryBlocked) {
+            // Nothing can read it back (error 33), and what is sent lands.
+            this.confirmedTracks += 1;
+            this.assumedTracks += 1;
+            this.$store.commit('trackScrobbled', 1);
+            this.recordStored(utcDayStartSec(sendTimestampSec));
+            consecutiveFailures = 0;
           } else {
             // Accepted is not stored: it counts once it is read back.
             this.pending.push({ scrobble: track, timestampSec: sendTimestampSec });

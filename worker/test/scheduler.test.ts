@@ -16,7 +16,7 @@ import { BlobStore, gzip, uploadChunk } from '../src/chunks';
 import { encryptCredential, sha256Hex, randomId } from '../src/crypto';
 import { ALGORITHM_VERSION, MAX_TRACKS_PER_JOB } from '../src/handoff';
 import { assignTimestamps } from '../src/timestamps';
-import { utcDayStartSec, nextUtcDayStartSec } from '../../src/shared/lastfm/dailyCap';
+import { utcDayStartSec, nextUtcDayStartSec, BLIND_DAILY_TARGET } from '../../src/shared/lastfm/dailyCap';
 import {
   runTick,
   SchedulerEnv,
@@ -41,6 +41,7 @@ import { WorkerAnalytics } from '../src/analytics';
 
 const NOW = 1_800_000_000;
 const SECRET = 'test-credential-secret-0123456789';
+const PRO_REQUIRED = 'Last.fm API error 33 (HTTP 403): Pro Required - The owner of this API key must have an active Pro subscription to call this method';
 
 class NodeSql implements Sql {
   constructor(private db: DatabaseSync) {}
@@ -166,6 +167,9 @@ class FakeLastFm {
 
   public countThrows = false;
 
+  /** Every read refused as Last.fm does for a key whose owner has no Pro. */
+  public readsRefused = false;
+
   constructor(public script: Script[] = []) {}
 
   async scrobbleBatch(entries: ScrobbleEntry[], sessionKey: string): Promise<BatchScrobbleResult> {
@@ -202,6 +206,9 @@ class FakeLastFm {
 
   async countScrobbles(_username: string, fromSec: number) {
     this.countCalls += 1;
+    if (this.readsRefused) {
+      throw new Error(PRO_REQUIRED);
+    }
     if (this.countThrows) {
       throw new Error('Last.fm API error 8 (HTTP 200)');
     }
@@ -210,6 +217,9 @@ class FakeLastFm {
 
   async getRecentTracks() {
     this.recentCalls += 1;
+    if (this.readsRefused) {
+      throw new Error(PRO_REQUIRED);
+    }
     if (this.recentThrowsRevoked) {
       throw new Error('Last.fm API error 9 (HTTP 403)');
     }
@@ -1817,6 +1827,47 @@ async function main() {
     await runTick(h.env, NOW);
     const job = await h.job();
     check('a read that stays down for days still needs a human', job.state === 'needs_attention', job.state);
+  }
+
+  console.log('\n-- reads refused for want of Pro: the day is budgeted from its own sends --');
+  {
+    const h = await harness({ total: 1000 });
+    h.fake.readsRefused = true;
+    for (let k = 0; k < 40; k += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await runTick(h.env, NOW + k * TICK_INTERVAL_SECONDS);
+    }
+    const today = utcDayStartSec(NOW);
+    const seconds = h.fake.sent.flatMap((s) => s.entries.map((e) => e.timestampSec));
+    check('it sends rather than waiting for a read that never answers', seconds.length > 0, seconds.length);
+    check(`and stops at ${BLIND_DAILY_TARGET} for the day`, seconds.length === BLIND_DAILY_TARGET, seconds.length);
+    check('all of them on today', seconds.every((s) => utcDayStartSec(s) === today));
+    const job = await h.job();
+    check('then waits for tomorrow, as on a full day',
+      job.state === 'active' && job.state_reason === DAY_FULL_REASON && job.consecutive_failures === 0,
+      { state: job.state, reason: job.state_reason, failures: job.consecutive_failures });
+    check('counting what it sent as scrobbled', job.scrobbled_count === BLIND_DAILY_TARGET, job.scrobbled_count);
+  }
+
+  console.log('\n-- reads refused for want of Pro: an unresolved batch is repeated, not duplicated --');
+  {
+    const h = await harness({
+      total: 120,
+      script: [{ kind: 'throw', message: 'Network request failed' }],
+    });
+    await runTick(h.env, NOW);
+    const lost = h.fake.sent[0].entries;
+    h.fake.readsRefused = true;
+    await runTick(h.env, NOW + 7200);
+    const batch = await h.sql.first<any>('SELECT state FROM batches WHERE job_id = ? ORDER BY sent_at ASC LIMIT 1', [h.jobId]);
+    check('the batch no read can resolve is abandoned', batch.state === 'abandoned', batch.state);
+    const resent = h.fake.sent[1]?.entries ?? [];
+    check('its plays go out again under the seconds they were first sent with',
+      resent.length >= lost.length && lost.every((e, i) => resent[i].track === e.track
+        && resent[i].timestampSec === e.timestampSec),
+      { lost: lost.slice(0, 2), resent: resent.slice(0, 2) });
+    const job = await h.job();
+    check('and the job carries on', job.state === 'active' || job.state === 'completed', job.state);
   }
 
   console.log('\n-- just after midnight it waits for room, not for tomorrow --');

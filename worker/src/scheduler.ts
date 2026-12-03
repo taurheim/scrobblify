@@ -36,6 +36,7 @@ import {
   tripBreaker,
   haltGlobally,
   unresolvedSeconds,
+  sentOnDay,
   REPEATABLE_WINDOW_SECONDS,
 } from './store';
 import { BlobStore, JobTrack, readChunkFor } from './chunks';
@@ -55,12 +56,14 @@ import {
   isRateLimitError,
   isInvalidSessionKeyError,
   isSuspendedApiKeyError,
+  isProRequiredError,
   isNetworkError,
   type ScrobbleOutcome,
 } from '../../src/shared/lastfm/protocol';
 import {
   DAY_FULL_REASON,
   LASTFM_DAILY_CAP,
+  blindUsage,
   importBudget,
   nextUtcDayStartSec,
   utcDayStartSec,
@@ -443,6 +446,27 @@ async function reconcile(
       if (isInvalidSessionKeyError(e)) {
         throw e;
       }
+      /*
+        Error 33 (the API key's owner has no Last.fm Pro) refuses every read,
+        so this lookup would never answer and the job could never send again.
+        Abandoned, the batch's entries are repeated under the seconds they were
+        sent with (`unresolvedSeconds`), and Last.fm drops an identical
+        (artist, track, timestamp) repeat, so a play that did land is not
+        duplicated.
+      */
+      if (isProRequiredError(e)) {
+        // eslint-disable-next-line no-await-in-loop
+        await env.sql.run(
+          "UPDATE batches SET state = 'abandoned', settled_at = ? WHERE id = ? AND state = 'sending'",
+          [nowSec, batch.id],
+        );
+        // eslint-disable-next-line no-await-in-loop
+        await audit(env.sql, lease.job.id, lease.generation, 'reconcile_abandoned_reads_refused', {
+          batch: batch.id,
+        }, nowSec);
+        // eslint-disable-next-line no-continue
+        continue;
+      }
       // An inconclusive lookup must not be read as "nothing was stored".
       // Leaving the batch in `sending` costs another reconciliation next tick;
       // treating it as lost costs the user 50 duplicate scrobbles.
@@ -708,12 +732,27 @@ async function usedOnDay(
   if (known !== undefined) {
     return known;
   }
-  const stored = await env.lastfm.countScrobbles(
-    job.username,
-    daySec,
-    nextUtcDayStartSec(daySec) - 1,
-    sessionKey,
-  );
+  let stored: number;
+  try {
+    stored = await env.lastfm.countScrobbles(
+      job.username,
+      daySec,
+      nextUtcDayStartSec(daySec) - 1,
+      sessionKey,
+    );
+  } catch (error) {
+    /*
+      Error 33: the API key's owner has no Last.fm Pro, so every read is
+      refused while scrobbling still works and what is sent lands (checked
+      against users' libraries on 2026-12-02). Waiting would never end, so the
+      day is budgeted from this job's own sends, with the wider blind margin
+      for the user's own listening, which nothing can see.
+    */
+    if (!isProRequiredError(error)) {
+      throw error;
+    }
+    stored = blindUsage(await sentOnDay(env.sql, job.id, daySec));
+  }
   dayUsage.set(daySec, stored);
   return stored;
 }

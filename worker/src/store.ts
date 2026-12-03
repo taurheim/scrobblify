@@ -627,6 +627,40 @@ export async function unresolvedSeconds(
   return { repeatable, stale };
 }
 
+/**
+ * How many plays this job has put on the UTC day starting at `daySec`, from
+ * its own batch rows: the distinct seconds it spent there. Distinct, because a
+ * retry repeats its second. Entries Last.fm refused still count, which only
+ * makes the budget smaller. Only rows sent since that day began can hold one:
+ * no send is stamped later than it went out.
+ *
+ * For when Last.fm refuses to say how many the day holds (error 33).
+ */
+export async function sentOnDay(sql: Sql, jobId: string, daySec: number): Promise<number> {
+  const rows = await sql.all<{ assigned_timestamps: string }>(
+    'SELECT assigned_timestamps FROM batches WHERE job_id = ? AND sent_at >= ?',
+    [jobId, daySec],
+  );
+  const endSec = daySec + 86400;
+  const seconds = new Set<number>();
+  rows.forEach((row) => {
+    let parsed: any;
+    try {
+      parsed = JSON.parse(row.assigned_timestamps);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(parsed)) { return; }
+    parsed.forEach((v) => {
+      const sec = v && Number(v.timestampSec);
+      if (Number.isFinite(sec) && sec >= daySec && sec < endSec) {
+        seconds.add(sec);
+      }
+    });
+  });
+  return seconds.size;
+}
+
 export interface Control {
   paused: number;
   paused_reason: string | null;

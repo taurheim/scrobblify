@@ -4397,6 +4397,100 @@ test.describe('Session Resume', () => {
       library_unreadable: true,
     });
   });
+
+  // A re-tagged play, saved as sent but not yet confirmed.
+  function sentUnconfirmed(n: number, sentTimestampSec: number) {
+    return {
+      track: `Track ${n}`,
+      artist: `Artist ${n}`,
+      album: '',
+      timestamp: Date.UTC(2024, 0, n),
+      reTagged: true,
+      sentTimestampSec,
+    };
+  }
+
+  test('when Last.fm refuses every read for want of Pro, sent plays count and nothing is sent twice', async ({ page }) => {
+    // Since 2026-12-01 Last.fm answers every read with error 33 unless the API
+    // key's owner has Pro, while scrobbling keeps working and lands. Nothing
+    // was ever confirmed, so progress stood still at "sent, couldn't confirm".
+    test.setTimeout(60000);
+    const events = captureEvents(page);
+    const library = await interceptLastFm(page, { recentTracksError: 33 });
+    const scrobbled: string[] = [];
+    page.on('request', (request) => {
+      if (new URLSearchParams(request.postData() || '').get('method') === 'track.scrobble') {
+        scrobbled.push(new URLSearchParams(request.postData() || '').get('track[0]') || '');
+      }
+    });
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const state = reTaggedState(10);
+    await page.goto('/#/scrobble');
+    await mockLastFmAuth(page);
+    // Two plays an earlier run sent while reads were refused, never confirmed.
+    await seedSavedState(page, {
+      ...state,
+      completedIndices: [0, 1],
+      pendingVerification: [sentUnconfirmed(1, nowSec - 600), sentUnconfirmed(2, nowSec - 599)],
+      lastReTagTimestampSec: nowSec - 599,
+    });
+    await page.reload();
+    await expect(page.locator('text=Resume previous session?')).toBeVisible({ timeout: 10000 });
+    await page.getByRole('button', { name: 'Resume', exact: true }).click();
+    await page.waitForTimeout(2500);
+    await page.getByRole('button', { name: 'Scrobble', exact: true }).click();
+
+    await expect(page.locator('text=Finished scrobbling')).toBeVisible({ timeout: 30000 });
+    expect(scrobbled).toEqual(['Track 3', 'Track 4', 'Track 5', 'Track 6', 'Track 7', 'Track 8', 'Track 9', 'Track 10']);
+    expect(library.plays).toHaveLength(8);
+    await expect(page.locator('text=We scrobbled 10 tracks')).toBeVisible();
+    await expect(page.locator('text=couldn\'t be read to confirm')).toHaveCount(0);
+    await expect.poll(() => events.find((e) => e.name === 'scrobble_completed')?.props).toMatchObject({
+      library_blocked: true,
+      unconfirmed_tracks: 0,
+      total_succeeded: 10,
+    });
+  });
+
+  test('a re-dated play sent while reads were refused is never sent again, even once they work', async ({ page }) => {
+    // Its day is full and it isn't in the library, which normally means
+    // Last.fm dropped it and it goes back in the queue. One sent while reads
+    // were refused is taken as stored instead: re-sending it could only
+    // duplicate it.
+    test.setTimeout(60000);
+    const library = await interceptLastFm(page);
+    const scrobbled: string[] = [];
+    page.on('request', (request) => {
+      if (new URLSearchParams(request.postData() || '').get('method') === 'track.scrobble') {
+        scrobbled.push(new URLSearchParams(request.postData() || '').get('track[0]') || '');
+      }
+    });
+    const sentSec = Date.UTC(2026, 11, 2, 12) / 1000;
+    for (let n = 0; n < 750; n++) {
+      library.add({
+        track: `Own ${n}`, artist: 'Own', album: '', uts: sentSec + 3600,
+      });
+    }
+
+    const state = reTaggedState(3);
+    await page.goto('/#/scrobble');
+    await mockLastFmAuth(page);
+    await seedSavedState(page, {
+      ...state,
+      completedIndices: [0],
+      pendingVerification: [sentUnconfirmed(1, sentSec)],
+    });
+    await page.reload();
+    await expect(page.locator('text=Resume previous session?')).toBeVisible({ timeout: 10000 });
+    await page.getByRole('button', { name: 'Resume', exact: true }).click();
+    await page.waitForTimeout(2500);
+    await page.getByRole('button', { name: 'Scrobble', exact: true }).click();
+
+    await expect(page.locator('text=Finished scrobbling')).toBeVisible({ timeout: 30000 });
+    expect(scrobbled).toEqual(['Track 2', 'Track 3']);
+    await expect(page.locator('text=We scrobbled 3 tracks')).toBeVisible();
+  });
 });
 
 test.describe('Rate limit handling', () => {
