@@ -42,6 +42,7 @@ export const ApiErrorCode = {
   LoginRequired: 17,
   SuspendedApiKey: 26,
   RateLimitExceeded: 29,
+  ProRequired: 33,
 } as const;
 
 export interface ScrobbleEntry {
@@ -324,6 +325,18 @@ export function isInvalidSessionKeyError(error: unknown): boolean {
  */
 export function isLoginRequiredError(error: unknown): boolean {
   return hasErrorCode(error, [ApiErrorCode.LoginRequired]);
+}
+
+/**
+ * Error 33, "Pro Required - The owner of this API key must have an active Pro
+ * subscription to call this method". Since 2026-12-01 Last.fm answers every
+ * read (`user.getrecenttracks`, `track.getInfo`, …) this way for a key whose
+ * owner has no Pro subscription, while `track.scrobble` and sign-in keep
+ * working. It is about the key, not the user: every read fails until the
+ * owner subscribes.
+ */
+export function isProRequiredError(error: unknown): boolean {
+  return hasErrorCode(error, [ApiErrorCode.ProRequired]);
 }
 
 /** The API key itself is suspended; every caller using it is dead until fixed. */

@@ -682,6 +682,11 @@ discards a scrobble duplicating an existing (artist, track, timestamp) while
 reporting it as accepted, and the read-back matches on timestamp, so the
 existing play confirms the duplicate.
 
+**From 2026-12-01 nothing could be confirmed** (Last.fm error 33, see "Last.fm's
+daily cap"): `total_succeeded` stood still while `unconfirmed_tracks` grew,
+until the blind mode shipped. From then, events with `library_blocked: true`
+count accepted plays as succeeded without a read-back (`assumed_tracks`).
+
 ### Adding instrumentation
 
 Use the helpers in `src/services/Analytics.ts` (`trackEvent`, `trackError`,
@@ -835,6 +840,40 @@ the source of truth:
   sends, and the scrobbling and paused panels say Last.fm won't let Scrobblify
   read the listening rather than "being checked" / "checked when you resume".
   Every scrobble event carries it as `library_unreadable`.
+
+**Last.fm refuses every read unless the API key's owner has Pro** (error 33,
+`Pro Required`, since 2026-12-01; #224). `track.scrobble` and sign-in still
+work, and what is sent lands: checked against users' public libraries on
+2026-12-02. Until the owner subscribes, the app runs blind
+(`isProRequiredError`, `ApiErrorCode.ProRequired`):
+
+- **Browser.** The first error 33 in a run sets `libraryUnreadable` and
+  `libraryBlocked`. Accepted plays then count as scrobbled at once instead of
+  going to `pending`, and plays already pending (from this run or a saved
+  `pendingVerification`) are counted too (`assumePendingStored`). The day's
+  budget is this browser's own sends against `BLIND_DAILY_TARGET` (650,
+  `blindUsage` in `src/shared/lastfm/dailyCap.ts`), shown as "Sent today
+  (UTC): N / 650". Each run asks again, so it switches itself off once reads
+  work. Scrobble events carry `library_blocked` and `assumed_tracks`. Track
+  lengths can't be looked up either: `removeInvalidListens` gives every play
+  the 2-minute default.
+- **Never sent twice.** A re-dated play restored from saved progress as
+  pending, and sent between 2026-12-01 and 2026-12-17 UTC
+  (`sentWhileReadsRefused`), is never put back in the queue, even if a read
+  after Pro is restored finds it missing on a full day: it is counted as
+  stored. Those are the plays an earlier run (or a tab on an older build) may
+  have sent blind; plays this run sent are checked normally. Re-dated plays
+  are always stamped on their send day, so the window covers every one sent
+  blind. Real-dated plays are never re-sent anyway (a lost one is failed).
+- **Worker.** `usedOnDay` falls back to `blindUsage(sentOnDay(...))`: the
+  distinct seconds this job's own batch rows spent on that day. So a job sends
+  650 a day and then waits for the next UTC day as usual, instead of failing
+  every attempt and parking as `needs_attention`. Reconciliation can't read
+  either: an unresolved `sending` batch is abandoned on error 33
+  (`reconcile_abandoned_reads_refused` audit row) and its entries are repeated
+  under the seconds they were first sent with, which Last.fm deduplicates.
+  **From 2026-12-01 until this shipped, worker jobs sent nothing**: 610
+  `scrobble_library_unreadable` with `lastfm_error` 33 on 2026-12-02 alone.
 
 The Last.fm mock (`tests/lastfmMock.js`) models this, for Playwright and
 `dev:mock` alike: its library is stateful, enforces the cap per UTC day and

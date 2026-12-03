@@ -760,6 +760,11 @@ export default class LastFm {
     return protocol.isLoginRequiredError(error);
   }
 
+  // Error 33: the API key's owner needs Last.fm Pro for reads. Scrobbling works.
+  public static isProRequiredError(error: unknown): boolean {
+    return protocol.isProRequiredError(error);
+  }
+
   // No session key at all, so nothing was sent. Like error 9 the only way
   // forward is signing in, and the track is not at fault.
   public static isNotAuthenticatedError(error: unknown): boolean {
