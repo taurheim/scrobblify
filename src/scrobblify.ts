@@ -27,6 +27,12 @@ interface DuplicateMatchOptions {
   caseInsensitive?: boolean;
 }
 
+const UNKNOWN_PLACEHOLDERS = new Set(['unknown track', 'unknown artist']);
+
+function isUnknownPlaceholder(value: string): boolean {
+  return UNKNOWN_PLACEHOLDERS.has(value.trim().toLowerCase());
+}
+
 export default class Scrobblify {
   /*
     How much time around a given scrobble do we consider it a duplicate?
@@ -295,8 +301,9 @@ export default class Scrobblify {
 
   /*
     Parses one Spotify history file. Rows that can't become a play (an artist
-    or track that isn't text, or a timestamp that isn't a date) are skipped
-    and counted rather than thrown: one odd row used to skip the whole file.
+    or track that isn't text, a timestamp that isn't a date, or Spotify's
+    Unknown Track / Unknown Artist placeholder pair) are skipped and counted
+    rather than thrown: one odd row used to skip the whole file.
   */
   public parseSpotifyJson(jsonString: string): { listens: SpotifyListen[]; skippedRows: number } {
     // Strip a leading UTF-8 BOM (\uFEFF) and surrounding whitespace before
@@ -320,6 +327,15 @@ export default class Scrobblify {
           : asText(play.master_metadata_album_artist_name);
         const listenDate = new Date(play.ts);
         if (trackName === null || artistName === null || Number.isNaN(listenDate.getTime())) {
+          skippedRows++;
+          return;
+        }
+        // Last.fm answers a scrobble for Spotify's Unknown Track / Unknown
+        // Artist pair `accepted` and then keeps nothing (#190), so importing
+        // them promises plays that can never appear. Only the pair is dropped:
+        // a row that names one side may still be a real play, and losing a
+        // real scrobble is the failure this filter exists to avoid.
+        if (isUnknownPlaceholder(trackName) && isUnknownPlaceholder(artistName)) {
           skippedRows++;
           return;
         }
