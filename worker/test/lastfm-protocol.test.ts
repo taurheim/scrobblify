@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 import {
   buildLastFmErrorMessage,
   isInvalidSessionKeyError,
@@ -67,4 +69,4 @@ function main() {
   process.exitCode = failures === 0 ? 0 : 1;
 }
 
-main();
+run(main);

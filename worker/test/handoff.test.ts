@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 /**
  * Handoff tests, including the failure modes that matter more than the happy
  * path: replayed callbacks, a username that does not match, an expired state,
@@ -581,7 +583,4 @@ async function main() {
   process.exit(failures === 0 ? 0 : 1);
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+run(main);

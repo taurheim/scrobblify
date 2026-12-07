@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 /**
  * Tests for settling the worker's repeated seconds against real history.
  *
@@ -239,4 +241,4 @@ async function main() {
   console.log('\nALL PASSED');
 }
 
-main();
+run(main);

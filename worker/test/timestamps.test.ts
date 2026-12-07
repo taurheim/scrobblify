@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 /**
  * Timestamp assignment tests.
  *
@@ -281,4 +283,4 @@ function main() {
   process.exit(failures === 0 ? 0 : 1);
 }
 
-main();
+run(main);
