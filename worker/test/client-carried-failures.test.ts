@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 /**
  * Tests for the carried-failure lifecycle.
  *
@@ -261,4 +263,4 @@ function main() {
   console.log('\nALL PASSED');
 }
 
-main();
+run(main);

@@ -1831,6 +1831,20 @@ Get-CimInstance Win32_Process -Filter "ProcessId = $((Get-NetTCPConnection -Loca
 
 CI is unaffected, since it starts from nothing and uses the default.
 
+The worker and the client modules it shares are tested separately, by Node
+scripts: `cd worker; npm test` typechecks and then runs every
+`worker/test/*.test.ts` through `worker/scripts/run-tests.mjs`. **Every test
+file must end with `run(main)`** from `worker/test/harness.ts`, which exits 1
+if `main` threw or set `process.exitCode`, else 0. The runner preloads
+`worker/scripts/test-exit-hook.cjs`, which fails a test whose event loop
+empties before that exit, with "test stopped with work still pending". So a
+test that awaits a promise nothing settles fails, where it used to exit 0
+halfway through and count as passed (#194), and so does a file that returns
+without calling `run`. A file that runs over five minutes fails too.
+`run-tests.mjs [dir]` runs another directory's top-level `*.test.ts` (it
+doesn't recurse, so `worker/test/fixtures/` stays out of the suite);
+`runner.test.ts` uses it to check the runner against those fixtures.
+
 Verify a regression test actually catches its bug with
 `git stash push -- <source file>`, re-run, `git stash pop`. A test that passes
 both ways is testing nothing.
