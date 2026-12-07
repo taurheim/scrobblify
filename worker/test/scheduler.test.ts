@@ -990,6 +990,68 @@ async function main() {
     check('the job still finishes', job.state === 'completed', job.state);
   }
 
+  console.log('\n-- a play found behind an unresolved one keeps its second (#195) --');
+  {
+    /*
+      The read finds the second entry but not the first, so the cursor stays
+      put and both are sent again. The second was recorded `accepted` and lost
+      its second, so it went out under a fresh one beside the play already
+      stored: a duplicate.
+    */
+    const h = await harness({
+      total: 2,
+      script: [{ kind: 'throw', message: 'Network request failed' }],
+    });
+    await runTick(h.env, NOW);
+    const original = h.fake.sent[0].entries;
+    h.fake.recent = [{ artist: original[1].artist, track: original[1].track, timestampSec: original[1].timestampSec }];
+    await runTick(h.env, NOW + 7200);
+    const resent = h.fake.sent[1]?.entries ?? [];
+    check('the unresolved play is repeated under its second',
+      resent[0]?.track === original[0].track && resent[0].timestampSec === original[0].timestampSec,
+      { original: original[0], resent: resent[0] });
+    check('and so is the play already stored, which Last.fm then drops as a repeat',
+      resent[1]?.track === original[1].track && resent[1].timestampSec === original[1].timestampSec,
+      { original: original[1], resent: resent[1] });
+    const job = await h.job();
+    check('each is counted once', job.state === 'completed' && job.scrobbled_count === 2, job);
+  }
+
+  console.log('\n-- a reconciliation read cut short is not evidence of absence (#195) --');
+  {
+    /*
+      Three full pages of the user's own listening fill the read, so it ends
+      before reaching the batch's first entry while finding its second.
+    */
+    const h = await harness({
+      total: 2,
+      script: [{ kind: 'throw', message: 'Network request failed' }],
+    });
+    await runTick(h.env, NOW);
+    const original = h.fake.sent[0].entries;
+    let reads = 0;
+    h.fake.getRecentTracks = async () => {
+      reads += 1;
+      const page = Array.from({ length: 200 }, (_, i) => ({
+        artist: `Other ${reads}-${i}`, track: `Other ${reads}-${i}`, timestampSec: original[1].timestampSec,
+      }));
+      if (reads === 1) {
+        page[0] = { artist: original[1].artist, track: original[1].track, timestampSec: original[1].timestampSec };
+      }
+      return page;
+    };
+    await runTick(h.env, NOW + 7200);
+    const audit = await h.sql.first<{ detail: string }>(
+      "SELECT detail FROM audit WHERE job_id = ? AND event = 'reconciled'", [h.jobId],
+    );
+    check('the reconciliation says its read was cut short',
+      !!audit && JSON.parse(audit.detail).truncated === true, audit);
+    const resent = h.fake.sent[1]?.entries ?? [];
+    check('every entry is repeated under the second it was sent with',
+      resent.length === 2 && resent.every((e, n) => e.timestampSec === original[n].timestampSec),
+      { original, resent });
+  }
+
   console.log('\n-- reconciliation lookup itself fails --');
   {
     const h = await harness({
@@ -1515,7 +1577,15 @@ async function main() {
       compressed: buf,
     }, NOW);
 
+    /*
+      Two jobs of four batches each don't fit one invocation's queries (#211),
+      so the one behind waits a tick, keeping its place at the front.
+    */
     await runTick(h.env, NOW);
+    const first = h.fake.sent.map((s) => s.sessionKey);
+    check('one job takes a whole slice in one tick',
+      first.length === MAX_BATCHES_PER_JOB_PER_TICK && new Set(first).size === 1, first);
+    await runTick(h.env, NOW + TICK_INTERVAL_SECONDS);
     const keys = new Set(h.fake.sent.map((s) => s.sessionKey));
     check('a long job does not starve the one behind it', keys.size === 2, [...keys]);
     check('each got an equal slice',
@@ -2127,6 +2197,293 @@ async function main() {
       nextRunAt({ next_eligible_at: NOW + 2 * tick, locked_until: 0 }, NOW) === NOW + 2 * tick);
     check('a job a tick is running right now is sending now',
       nextRunAt({ next_eligible_at: NOW + 60, locked_until: NOW + 120 }, NOW + 5) === NOW + 5);
+  }
+
+  console.log('\n-- the handoff reaper shares the tick\'s invocation (#211) --');
+  {
+    /*
+      The reaper ran before the tick in the same invocation, one select plus
+      two queries per expired handoff and no limit, and the tick took eight
+      due jobs whatever they cost: the invocation went past D1's 50 queries.
+    */
+    const w = multiJobWorld();
+    const jobs: Harness[] = [];
+    for (let n = 0; n < 8; n += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      jobs.push(await harness({ total: 100, shared: w.shared, username: `busy${n}` }));
+    }
+    const pendingJobs: string[] = [];
+    for (let n = 0; n < 30; n += 1) {
+      const user = `abandoned${n}`;
+      // A third were approved and have a pending job holding the user's key.
+      const jobId = n % 3 === 0 ? `pending-${n}` : null;
+      if (jobId) {
+        pendingJobs.push(jobId);
+        // eslint-disable-next-line no-await-in-loop
+        await w.shared.sql.run(
+          `INSERT INTO jobs (id, username, live_username, state, algorithm_version, total_tracks,
+              session_key_ct, session_key_iv, created_at, updated_at, credential_expires_at)
+           VALUES (?, ?, ?, 'pending', ?, 10, 'ct', 'iv', ?, ?, ?)`,
+          [jobId, user, user, ALGORITHM_VERSION, NOW - 7200, NOW - 7200, NOW + 86400],
+        );
+      }
+      // eslint-disable-next-line no-await-in-loop
+      await w.shared.sql.run(
+        `INSERT INTO handoffs (id, state, username, live_username, payload_digest, track_count,
+            chunk_count, declared_bytes, algorithm_version, job_id, created_at, updated_at, expires_at)
+         VALUES (?, ?, ?, ?, 'digest', 10, 1, 100, ?, ?, ?, ?, ?)`,
+        [`h-${n}`, jobId ? 'pending_upload' : 'issued', user, user, ALGORITHM_VERSION, jobId,
+          NOW - 7200, NOW - 7200, NOW - 1 - n],
+      );
+    }
+    const open = async () => (await w.shared.sql.first<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM handoffs WHERE state NOT IN ('active', 'failed', 'reaped')",
+    ))!.n;
+
+    const first = await w.tick(NOW);
+    check('the first tick fits the invocation, reaper included',
+      withinLimit(first), { used: first.used, counted: first.report?.queries, error: first.error });
+    check('it reaps some expired handoffs', (first.report?.reaped ?? 0) > 0 && (await open()) < 30,
+      { reaped: first.report?.reaped, open: await open() });
+    check('and still runs jobs', (first.report?.jobsRun ?? 0) > 0, first.report);
+
+    const ticks: TickResult[] = [first];
+    let t = NOW;
+    const settled = async () => (await open()) === 0
+      && (await Promise.all(jobs.map((j) => j.job()))).every((j) => j.state === 'completed');
+    for (let i = 0; i < 100 && !(await settled()); i += 1) {
+      t += TICK_INTERVAL_SECONDS;
+      // eslint-disable-next-line no-await-in-loop
+      ticks.push(await w.tick(t));
+    }
+    check('no tick exceeds the invocation', ticks.every(withinLimit), worstTick(ticks));
+    check('jobs run in every tick that reaps',
+      ticks.every((x) => (x.report?.reaped ?? 0) === 0 || (x.report?.jobsRun ?? 0) > 0),
+      ticks.map((x) => [x.report?.reaped, x.report?.jobsRun]));
+    check('every expired handoff is reaped, once',
+      (await open()) === 0 && ticks.reduce((sum, x) => sum + (x.report?.reaped ?? 0), 0) === 30,
+      { open: await open(), reaped: ticks.map((x) => x.report?.reaped) });
+    check('within a few ticks', ticks.findIndex((x) => (x.report?.reaped ?? 0) === 0) <= 4,
+      ticks.map((x) => x.report?.reaped));
+    const handoffs = await w.shared.sql.all<{ state: string; failure_reason: string; live_username: string | null }>(
+      'SELECT state, failure_reason, live_username FROM handoffs',
+    );
+    check('as failed, reaped, and no longer live',
+      handoffs.every((x) => x.state === 'failed' && x.failure_reason === 'reaped' && x.live_username === null),
+      handoffs.slice(0, 3));
+    const pending = await w.shared.sql.all<{ state: string; session_key_ct: string | null }>(
+      `SELECT state, session_key_ct FROM jobs WHERE id IN (${pendingJobs.map(() => '?').join(', ')})`,
+      pendingJobs,
+    );
+    check('their pending jobs are cancelled and their keys deleted',
+      pending.length === 10 && pending.every((j) => j.state === 'cancelled' && j.session_key_ct === null),
+      pending);
+    const done = await Promise.all(jobs.map((j) => j.job()));
+    check('and every job finishes, each play sent once',
+      done.every((j) => j.state === 'completed' && j.scrobbled_count === 100)
+        && jobs.every((_, n) => w.shared.fake.sentPerUser.get(`busy${n}`) === 100),
+      { done: done.map((j) => [j.state, j.scrobbled_count]), sent: Array.from(w.shared.fake.sentPerUser) });
+  }
+
+  console.log('\n-- whole batches of failures fit one invocation --');
+  {
+    /*
+      A batch Last.fm refuses outright, and one whose real dates fall on a full
+      day, each record fifty failure rows in the commit that settles them.
+    */
+    const w = multiJobWorld();
+    w.shared.fake.script = Array.from({ length: 8 }, () => ({
+      kind: 'ignore' as const, from: 0, code: 1, message: 'Artist ignored',
+    }));
+    const listenSec = NOW - 2 * 86400;
+    const jobs: Harness[] = [];
+    for (let n = 0; n < 8; n += 1) {
+      const dayFull = n % 2 === 1;
+      // eslint-disable-next-line no-await-in-loop
+      jobs.push(await harness({
+        total: 50,
+        shared: w.shared,
+        username: `fail${n}`,
+        ...(dayFull ? { originalDaysAgo: 2, spacingSec: 1 } : {}),
+      }));
+      if (dayFull) {
+        w.shared.fake.elsewhere.set(`fail${n}:${utcDayStartSec(listenSec)}`, LASTFM_DAILY_CAP);
+      }
+    }
+    const states = () => Promise.all(jobs.map((j) => j.job()));
+    const ticks: TickResult[] = [];
+    let t = NOW;
+    for (let i = 0; i < 40 && !(await states()).every((j) => j.state === 'completed'); i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      ticks.push(await w.tick(t));
+      t += TICK_INTERVAL_SECONDS;
+    }
+    check('no tick exceeds the invocation', ticks.every(withinLimit), worstTick(ticks));
+    const final = await states();
+    check('every play is recorded as failed',
+      final.every((j) => j.state === 'completed' && j.failed_count === 50 && j.scrobbled_count === 0),
+      final.map((j) => [j.state, j.failed_count]));
+    const rows = await w.shared.sql.all<{ job_id: string; n: number }>(
+      'SELECT job_id, COUNT(*) AS n FROM failures GROUP BY job_id',
+    );
+    check('with a failure row for each', rows.length === 8 && rows.every((r) => r.n === 50), rows);
+  }
+
+  console.log('\n-- reads refused for want of Pro: real dates over many days fit one invocation --');
+  {
+    /*
+      Blind, each day's budget comes from this job's own sends. Read once per
+      day, a batch of real dates spread over two weeks cost a query per day it
+      touched, past what the tick sets aside for a batch.
+    */
+    const w = multiJobWorld();
+    w.shared.fake.readsRefused = true;
+    const jobs: Harness[] = [];
+    for (let n = 0; n < 8; n += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      jobs.push(await harness({
+        total: 100, shared: w.shared, username: `blind${n}`, originalDaysAgo: 12, spacingSec: 10_000,
+      }));
+    }
+    const states = () => Promise.all(jobs.map((j) => j.job()));
+    const ticks: TickResult[] = [];
+    let t = NOW;
+    for (let i = 0; i < 40 && !(await states()).every((j) => j.state === 'completed'); i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      ticks.push(await w.tick(t));
+      t += TICK_INTERVAL_SECONDS;
+    }
+    check('no tick exceeds the invocation', ticks.every(withinLimit), worstTick(ticks));
+    const sent = w.shared.fake.sentPerUser.get('blind0') ?? 0;
+    const final = await states();
+    check('every job finishes, its plays keeping their real dates',
+      final.every((j) => j.state === 'completed' && j.scrobbled_count === 100) && sent === 100,
+      { final: final.map((j) => [j.state, j.scrobbled_count]), sent });
+  }
+
+  console.log('\n-- draining parked jobs shares the invocation without starving anyone --');
+  {
+    const w = multiJobWorld();
+    const active: Harness[] = [];
+    const parked: Harness[] = [];
+    for (let n = 0; n < 8; n += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      active.push(await harness({ total: 100, shared: w.shared, username: `active${n}` }));
+      const user = `parked${n}`;
+      // eslint-disable-next-line no-await-in-loop
+      const p = await harness({
+        total: 20, shared: w.shared, username: user, job: { state: 'paused' },
+      });
+      parked.push(p);
+      const lib = w.shared.fake.library(user);
+      // Three batches whose responses were lost, all of which Last.fm stored.
+      for (let b = 0; b < 3; b += 1) {
+        const assigned = Array.from({ length: 5 }, (_, k) => {
+          const index = b * 5 + k;
+          return {
+            artist: `Artist ${index}`,
+            track: `Track ${index}`,
+            album: 'An Album',
+            index,
+            timestampSec: NOW - 20_000 + index,
+            preservedOriginal: false,
+          };
+        });
+        assigned.forEach((a) => lib.push({ artist: a.artist, track: a.track, timestampSec: a.timestampSec }));
+        // eslint-disable-next-line no-await-in-loop
+        await w.shared.sql.run(
+          `INSERT INTO batches (id, job_id, generation, start_index, entry_count, state,
+              assigned_timestamps, sent_at, created_at)
+           VALUES (?, ?, (SELECT generation FROM jobs WHERE id = ?), ?, 5, 'sending', ?, ?, ?)`,
+          [randomId(), p.jobId, p.jobId, b * 5, JSON.stringify(assigned), NOW - 10_000, NOW - 10_000],
+        );
+      }
+    }
+    // A job the sweep can never settle: it has no credential, so it is drainable every tick.
+    const stuck = await harness({
+      total: 10,
+      shared: w.shared,
+      username: 'stuck',
+      job: {
+        state: 'needs_reauth', session_key_ct: null, session_key_iv: null, live_username: null,
+      },
+    });
+    await w.shared.sql.run(
+      `INSERT INTO batches (id, job_id, generation, start_index, entry_count, state,
+          assigned_timestamps, sent_at, created_at)
+       VALUES (?, ?, 0, 0, 1, 'sending', ?, ?, ?)`,
+      [randomId(), stuck.jobId, JSON.stringify([{
+        artist: 'Artist 0', track: 'Track 0', index: 0, timestampSec: NOW - 20_000,
+      }]), NOW - 10_000, NOW - 10_000],
+    );
+
+    const sending = async (x: Harness) => (await w.shared.sql.first<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM batches WHERE job_id = ? AND state = 'sending'", [x.jobId],
+    ))!.n;
+    const settled = async () => (await Promise.all(active.map((j) => j.job())))
+      .every((j) => j.state === 'completed')
+      && (await Promise.all(parked.map(sending))).every((n) => n === 0);
+    const ticks: TickResult[] = [];
+    let t = NOW;
+    for (let i = 0; i < 150 && !(await settled()); i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      ticks.push(await w.tick(t));
+      t += TICK_INTERVAL_SECONDS;
+    }
+    check('no tick exceeds the invocation', ticks.every(withinLimit), worstTick(ticks));
+    const done = await Promise.all(active.map((j) => j.job()));
+    check('every active job still finishes',
+      done.every((j) => j.state === 'completed' && j.scrobbled_count === 100),
+      done.map((j) => [j.state, j.scrobbled_count]));
+    const drained = await Promise.all(parked.map(async (p) => ({ job: await p.job(), sending: await sending(p) })));
+    check('every parked job is drained, and stays parked',
+      drained.every((d) => d.sending === 0 && d.job.cursor === 15 && d.job.scrobbled_count === 15
+        && d.job.state === 'paused'),
+      drained.map((d) => [d.sending, d.job.cursor, d.job.scrobbled_count, d.job.state]));
+    check('nothing is sent while draining',
+      parked.every((_, n) => !w.shared.fake.sentPerUser.has(`parked${n}`)), Array.from(w.shared.fake.sentPerUser));
+  }
+
+  console.log('\n-- a take-back drains its own job however many others are waiting (#212) --');
+  {
+    /*
+      The on-demand drain only looked among the eight least recently updated
+      drainable jobs. Dormant ones are never swept, so they collect there.
+    */
+    const w = multiJobWorld();
+    const parked: Harness[] = [];
+    for (let n = 0; n < 9; n += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const p = await harness({
+        total: 10,
+        shared: w.shared,
+        username: `dormant${n}`,
+        job: {
+          state: 'dormant',
+          session_key_ct: null,
+          session_key_iv: null,
+          live_username: null,
+          updated_at: NOW - 1000 + n,
+        },
+      });
+      parked.push(p);
+      // eslint-disable-next-line no-await-in-loop
+      await w.shared.sql.run(
+        `INSERT INTO batches (id, job_id, generation, start_index, entry_count, state,
+            assigned_timestamps, sent_at, created_at)
+         VALUES (?, ?, 0, 0, 1, 'sending', ?, ?, ?)`,
+        [randomId(), p.jobId, JSON.stringify([{
+          artist: 'Artist 0', track: 'Track 0', index: 0, timestampSec: NOW - 20_000,
+        }]), NOW - 10_000, NOW - 10_000],
+      );
+    }
+    const stateOf = async (x: Harness) => (await w.shared.sql.first<{ state: string }>(
+      'SELECT state FROM batches WHERE job_id = ?', [x.jobId],
+    ))!.state;
+    await drainJobOnDemand(w.env, parked[8].jobId, NOW);
+    check('the requested job is drained', (await stateOf(parked[8])) === 'abandoned', await stateOf(parked[8]));
+    check('and no other', (await Promise.all(parked.slice(0, 8).map(stateOf))).every((s) => s === 'sending'));
+    check('it stays where it was', (await parked[8].job()).state === 'dormant');
   }
 
   console.log(failures === 0 ? '\nALL PASSED' : `\n${failures} FAILURES`);
