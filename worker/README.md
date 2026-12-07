@@ -178,17 +178,22 @@ spending cap, which is why the uploaded chunks moved out of it.
 
 The blobs get their own database so a full one refuses only new uploads (the
 client falls back to scrobbling locally) and never touches the scheduler's
-data. Storage is bounded by construction: each compressed chunk is capped at
-1 MB (D1 rows max out at 2 MB), each job at 8 MB, and at most 50 jobs hold a
-slot, so 400 MB against D1's 500 MB. A second cron (`17 * * * *`) deletes the
+data. Each compressed chunk is capped at 1 MB (D1 rows max out at 2 MB) and
+each job at 8 MB, and a preflight is only admitted while a whole job's 8 MB
+still fits a 400 MB budget (against D1's 500 MB) counting every stored chunk
+and every handoff still able to upload. A second cron (`17 * * * *`) deletes the
 chunks of completed, failed and cancelled jobs within the hour.
 
 That cron also handles stalled jobs. A job left paused (or waiting for a
 reconnect) for 14 days goes `dormant`: its Last.fm key is deleted and its place
 freed, but its chunks stay so the user can reconnect or take them back. After
-30 more days it is cancelled and its chunks are swept. Because dormant jobs
-keep chunks without a place, the 400 MB figure is no longer a hard bound; a
-full blob database refuses new uploads and costs nothing.
+30 more days it is cancelled and its chunks are swept. Dormant jobs keep their
+chunks and batch rows without a place, so admission also counts them: the
+400 MB blob budget above, and 3,000,000 plays of batch rows (~250 MB) in the
+main database. When either is full, new preflights are refused as
+`at_capacity` and the browser keeps scrobbling locally; nothing dormant is
+deleted early. See "Admission holds three limits in one statement" in
+`AGENTS.md`.
 
 ### 8. Try it
 

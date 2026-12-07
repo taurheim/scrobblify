@@ -1268,8 +1268,8 @@ limit got the offer and a trip to Last.fm before the worker refused it as
 `too_large`. Its `role="button"` links answer Enter and Space.
 
 **The job limit stays at 60 days.** `MAX_TRACKS_PER_JOB` is
-`TRACKS_PER_DAY * 60` (42,000), the capacity probe's `maxTracks`.
-`worker/test/jobsize.test.ts` measures the worst-case upload (every play
+`TRACKS_PER_DAY * 60` (42,000), the capacity probe's `maxTracks` while
+there is room (see "Admission" below). `worker/test/jobsize.test.ts` measures the worst-case upload (every play
 distinct, seeded 24/40/40-character names, all re-tagged) at about 80 KB per
 1,000 plays, so 89,000 would fit `MAX_JOB_COMPRESSED_BYTES` (8 MB) with 10%
 headroom, and briefly was the limit. It went back because other costs grew
@@ -1301,6 +1301,40 @@ counts each statement), so an export costs ~11 queries however big the job
 the count needs more than 60 days at 700 a day, which today's limit never
 allows (42,000 is exactly 60 days). The mock worker's `MAX_TRACKS` matches;
 its `maxTracks` option raises it for a test.
+
+**Admission holds three limits in one statement** (#199, #198, #215).
+`reserveSlot` (`worker/src/store.ts`) inserts the preflight's handoff with
+`INSERT … SELECT … WHERE` all three hold, and no row inserted is
+`at_capacity`:
+
+| Limit | Counts | Budget |
+| --- | --- | --- |
+| Slots (`COMMITTED_SLOTS_SQL`) | jobs in `SLOT_CONSUMING_STATES`, plus open handoffs without a job | `max_concurrent_jobs` (50) |
+| Blob storage (`STORAGE_AVAILABLE_SQL`) | every chunk row's `compressed_bytes`, whatever its job's state, plus a whole `MAX_JOB_COMPRESSED_BYTES` (8 MB) for each handoff that may still upload (`issued`, `exchanging`, `pending_upload`), less what its job has uploaded; the new job needs a whole 8 MB | `BLOB_STORAGE_BUDGET_BYTES` (400 MB, of the blob database's 500 MB) |
+| Batch rows (`COMMITTED_PLAYS_SQL`) | `total_tracks` of every job not terminal (`dormant` included), or terminal with chunks left to sweep, plus the declared `track_count` of open handoffs without a job; the new job needs its own `trackCount` | `RETAINED_PLAYS_BUDGET` (3,000,000 plays, ~250 MB of settled rows at ~84 bytes, of the main database's 500 MB) |
+
+Slots alone don't bound storage, because a `dormant` job gives its slot up
+but keeps its upload and its batch rows for the 30-day take-back, so dormant
+jobs can pile up behind full slots. Nothing dormant is deleted early: a full
+budget refuses new jobs until housekeeping cancels expired ones and the blob
+sweep deletes their chunks and batch rows together (`deleteJobBlobs`). The
+batch-row budget is in plays because uploads compress to 20-30 bytes a play
+while a settled row keeps ~84, so the blob budget alone admitted retained jobs
+whose rows needed ~1.3 GB. 50 jobs of 42,000 are 2,100,000 plays, so slots
+stay the limit until dormant jobs accumulate. Not counted: `failures` rows,
+which a finished job keeps for 30 days after its batch rows are swept (one
+per failed play, usually a handful), and the rare batch row written after its
+job's sweep; the ~250 MB left over covers them. Before #199 the slot count
+was read before an unconditional insert, so two accounts' preflights could
+both take the last slot. `GET /scrobblify/capacity` evaluates the same
+expressions (`admissionRoom`): `available` needs all three, and `maxTracks` is
+`MAX_TRACKS_PER_JOB` or the batch-row room left, whichever is smaller (under
+`minTracks` nothing is offered). Reconnecting a dormant job
+(`reattachCredential`) takes a slot in its own conditioned update, but no
+storage: its upload and rows already count. Chunk uploads are held to 8 MB a
+job by `uploadChunk`, which is what the per-handoff reservation relies on
+(concurrent uploads for one job can get past that check, #226). None of this
+reads Last.fm, so blind mode (error 33) doesn't touch it.
 
 **Handing over without signing in** (since 2026-11-21). The worker takes a
 handoff and a sign-in with no username and adopts the Last.fm account that

@@ -45,11 +45,12 @@ export const MAX_COMPRESSED_BYTES = 1_000_000;
 /**
  * Compressed bytes one job may store in total.
  *
- * This is what bounds the blob database. Every non-terminal job holds a
- * capacity slot (`SLOT_CONSUMING_STATES`) and terminal ones are swept, so
- * storage never exceeds `max_concurrent_jobs` (50) times this: 400 MB against
- * D1's 500 MB. The largest accepted job, `MAX_TRACKS_PER_JOB` (42,000) with
- * every play distinct, measures about 3.4 MB (test/jobsize.test.ts); 89,000
+ * Admission reserves this much per job against `BLOB_STORAGE_BUDGET_BYTES`
+ * (400 MB, against the blob database's 500 MB), counting every stored chunk
+ * whatever its job's state. Slots alone don't bound it: a `dormant` job frees
+ * its slot but keeps its upload for the take-back (#198). The largest accepted
+ * job, `MAX_TRACKS_PER_JOB` (42,000), with every play distinct, measures about
+ * 3.4 MB (test/jobsize.test.ts); 89,000
  * would fit with 10% headroom, but see `MAX_TRACKS_PER_JOB` for why it stays.
  */
 export const MAX_JOB_COMPRESSED_BYTES = 8_000_000;
