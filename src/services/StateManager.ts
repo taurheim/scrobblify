@@ -2,6 +2,7 @@ import Scrobble, { PendingScrobble } from '@/models/Scrobble';
 import NotAProgressFileError from '@/services/NotAProgressFileError';
 import ProgressFileUnreadableError from '@/services/ProgressFileUnreadableError';
 import StorageTimeoutError, { STORAGE_WRITE_TIMEOUT_MS } from '@/services/StorageTimeoutError';
+import { trackEvent } from '@/services/Analytics';
 
 export interface SerializedScrobble {
   track: string;
@@ -52,6 +53,15 @@ export interface ScrobbleState {
    * this import, not just the most recent one.
    */
   originalSucceededCount: number;
+  /**
+   * A duplicate check is still owed on this unsent selection (#184): it was
+   * saved signed out, with "Check for duplicates" ticked, before the trip to
+   * Last.fm the check needs. The `send` sign-in intent asks for the check
+   * too, but an intent left unused (the tab died, an abandoned or expired
+   * sign-in) would lose it, so resuming the selection runs it instead.
+   * Cleared (`false`) by the save that records the check.
+   */
+  duplicatesPending?: boolean;
   /**
    * Timestamps (ms) of recent successful scrobbles — the rolling window used by
    * RateLimitTracker. This is the authoritative rate-limit record.
@@ -190,6 +200,121 @@ export const ACCOUNT_DATA_MESSAGE = 'This is Spotify\'s "Account data" export, w
 const DB_NAME = 'scrobblify';
 const STORE_NAME = 'scrobbleState';
 const STATE_KEY = 'current';
+/*
+  Written in the same transaction as every write or delete of `current`, and
+  never deleted. Its absence while the marker below exists means the browser
+  dropped the database (#183): this app never deletes it, only `current`.
+  A transaction that leaves `current` alone doesn't write it, so it can't
+  vouch for a database that was dropped meanwhile.
+*/
+const INTACT_KEY = 'intact';
+const MARKER_KEY = 'scrobblify.savedProgressMarker';
+
+function putCurrent(store: IDBObjectStore, state: ScrobbleState): void {
+  store.put(state, STATE_KEY);
+  store.put(1, INTACT_KEY);
+}
+
+function deleteCurrent(store: IDBObjectStore): void {
+  store.delete(STATE_KEY);
+  store.put(1, INTACT_KEY);
+}
+
+/**
+ * Identifies one save of saved progress: its import, when it was saved, and
+ * how far along it was. A caller that decided about a save compares this
+ * with what the slot holds at write time (#217, #218).
+ */
+export function savedFingerprint(saved: ScrobbleState): string {
+  return JSON.stringify([saved.importId || '', saved.savedAt || '', saved.originalSucceededCount || 0]);
+}
+
+/**
+ * A copy, in localStorage, of the counts of the last saved progress (#183).
+ * Browsers can drop IndexedDB while keeping localStorage (eviction, privacy
+ * tools), and saved progress then vanished without a trace: Home showed
+ * `username_only`, and the #124 file check had nothing to compare an older
+ * progress file with, so importing one re-sent everything in between.
+ *
+ * It is not written in the same transaction as the record (no such thing
+ * across the two stores), so on its own it can't tell a lost record from one
+ * another tab cleared on purpose between its save and its marker write. The
+ * `intact` key decides that: see `loadStateOrMissing`.
+ */
+export interface SavedProgressMarker {
+  importId: string;
+  userName: string;
+  originalSucceededCount: number;
+  originalTotalTracks: number;
+  savedAt: string;
+}
+
+export function readSavedProgressMarker(): SavedProgressMarker | null {
+  try {
+    const m = JSON.parse(localStorage.getItem(MARKER_KEY) || 'null');
+    if (!m || typeof m !== 'object'
+      || !Number.isFinite(m.originalSucceededCount) || m.originalSucceededCount < 0
+      || !Number.isFinite(m.originalTotalTracks) || m.originalTotalTracks < 0
+      || typeof m.savedAt !== 'string' || !Number.isFinite(Date.parse(m.savedAt))) {
+      return null;
+    }
+    return {
+      importId: typeof m.importId === 'string' ? m.importId : '',
+      userName: typeof m.userName === 'string' ? m.userName : '',
+      originalSucceededCount: m.originalSucceededCount,
+      originalTotalTracks: m.originalTotalTracks,
+      savedAt: m.savedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function markerRaw(): string | null {
+  try {
+    return localStorage.getItem(MARKER_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/*
+  After a committed save. Two tabs' writes can land in either order, so an
+  older save's marker never replaces a newer one's: a marker that understates
+  the progress only warns less, one that overstated it could warn wrongly.
+*/
+function writeMarker(state: ScrobbleState): void {
+  try {
+    const current = readSavedProgressMarker();
+    if (current && Date.parse(current.savedAt) > Date.parse(state.savedAt)) {
+      return;
+    }
+    const marker: SavedProgressMarker = {
+      importId: state.importId || '',
+      userName: state.userName || '',
+      originalSucceededCount: state.originalSucceededCount ?? (state.completedIndices || []).length,
+      originalTotalTracks: state.originalTotalTracks || state.totalTracks || 0,
+      savedAt: state.savedAt,
+    };
+    localStorage.setItem(MARKER_KEY, JSON.stringify(marker));
+  } catch {
+    // Best effort: the saved record stays authoritative.
+  }
+}
+
+// After a deliberate clear, unless another save has written its own since.
+function clearMarkerIfUnchanged(before: string | null): void {
+  try {
+    if (before !== null && localStorage.getItem(MARKER_KEY) === before) {
+      localStorage.removeItem(MARKER_KEY);
+    }
+  } catch {
+    // The clear itself has completed; a leftover marker is ignored (`intact`).
+  }
+}
+
+// `saved_progress_missing` once per marker per page load.
+let reportedMissing = '';
 
 export default class StateManager {
   /**
@@ -329,11 +454,53 @@ export default class StateManager {
     }
   }
 
-  public saveState(state: ScrobbleState): Promise<void> {
-    return this.transact((store) => {
-      store.put(state, STATE_KEY);
+  public async saveState(state: ScrobbleState): Promise<void> {
+    await this.transact((store) => {
+      putCurrent(store, state);
       return () => undefined;
     });
+    writeMarker(state);
+  }
+
+  /**
+   * Saves only if what the slot holds at write time is what the caller
+   * decided it may replace, in one `readwrite` transaction (the same
+   * compare-and-set as `clearStateIfMatching`). `matches` gets the stored
+   * state, or null, and must be synchronous. A take-back uses it so it never
+   * writes over progress saved after the user chose (#217), and a run so it
+   * never writes over another import saved since it started (#218).
+   *
+   * Returns whether the write happened.
+   */
+  public async saveStateIfMatching(
+    matches: (saved: ScrobbleState | null) => boolean,
+    state: ScrobbleState,
+  ): Promise<boolean> {
+    const wrote = await this.transact((store) => {
+      const req = store.get(STATE_KEY);
+      let put = false;
+      let thrown: unknown = null;
+      req.onsuccess = () => {
+        try {
+          if (matches((req.result as ScrobbleState | undefined) ?? null)) {
+            putCurrent(store, state);
+            put = true;
+          }
+        } catch (e) {
+          thrown = e;
+        }
+      };
+      return () => {
+        if (thrown) {
+          throw thrown;
+        }
+        return put;
+      };
+    });
+    if (wrote) {
+      writeMarker(state);
+    }
+    return wrote;
   }
 
   /**
@@ -370,8 +537,8 @@ export default class StateManager {
    *
    * Returns whether the write happened.
    */
-  public saveStateIfAhead(state: ScrobbleState): Promise<boolean> {
-    return this.transact((store) => {
+  public async saveStateIfAhead(state: ScrobbleState): Promise<boolean> {
+    const didWrite = await this.transact((store) => {
       const req = store.get(STATE_KEY);
       let wrote = false;
       let mismatch = false;
@@ -434,7 +601,7 @@ export default class StateManager {
           const toWrite = existingFailures.length > incomingFailures.length
             ? { ...state, failedDetails: existingFailures }
             : state;
-          store.put(toWrite, STATE_KEY);
+          putCurrent(store, toWrite);
           wrote = true;
         }
       };
@@ -445,23 +612,65 @@ export default class StateManager {
         return wrote;
       };
     });
+    if (didWrite) {
+      writeMarker(state);
+    }
+    return didWrite;
   }
 
   public async loadState(): Promise<ScrobbleState | null> {
-    const db = await this.openDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(STATE_KEY);
-      req.onsuccess = () => { db.close(); resolve(req.result ?? null); };
-      req.onerror = () => { db.close(); reject(req.error); };
-    });
+    return (await this.loadStateOrMissing()).state;
   }
 
-  public clearState(): Promise<void> {
-    return this.transact((store) => {
-      store.delete(STATE_KEY);
+  /**
+   * The saved state, and, when there is none, the marker of saved progress
+   * the browser lost (#183), or null.
+   *
+   * The record and `intact` are read in one transaction. Every write puts
+   * `intact`, and nothing here deletes it, so a missing record with `intact`
+   * present was cleared on purpose (by this tab or another, whatever the
+   * marker says: a tab's marker write can land after another tab's clear).
+   * Only with `intact` gone too, i.e. the database itself was dropped, does
+   * the marker describe lost progress. A marker from before `intact` existed
+   * can't be: both arrived in the same release, and every save writes both.
+   * Emits `saved_progress_missing` once per marker per page load.
+   */
+  public async loadStateOrMissing(): Promise<{ state: ScrobbleState | null; missing: SavedProgressMarker | null }> {
+    const db = await this.openDB();
+    const { state, intact } = await new Promise<{ state: ScrobbleState | null; intact: boolean }>(
+      (resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const store = tx.objectStore(STORE_NAME);
+        const req = store.get(STATE_KEY);
+        const seen = store.count(INTACT_KEY);
+        tx.oncomplete = () => { db.close(); resolve({ state: req.result ?? null, intact: seen.result > 0 }); };
+        tx.onerror = () => { db.close(); reject(tx.error); };
+        tx.onabort = () => { db.close(); reject(tx.error || new Error('The read was aborted.')); };
+      },
+    );
+    if (state || intact) {
+      return { state, missing: null };
+    }
+    const missing = readSavedProgressMarker();
+    const raw = markerRaw();
+    if (missing && raw && raw !== reportedMissing) {
+      reportedMissing = raw;
+      trackEvent('saved_progress_missing', {
+        marker_age_hours: Math.round((Date.now() - Date.parse(missing.savedAt)) / 360000) / 10,
+        saved_total_succeeded: missing.originalSucceededCount,
+        saved_original_total_tracks: missing.originalTotalTracks,
+      });
+    }
+    return { state: null, missing };
+  }
+
+  public async clearState(): Promise<void> {
+    const marker = markerRaw();
+    await this.transact((store) => {
+      deleteCurrent(store);
       return () => undefined;
     });
+    clearMarkerIfUnchanged(marker);
   }
 
   /**
@@ -486,10 +695,11 @@ export default class StateManager {
    * Returns what the disk holds afterwards, so a caller can tell "the queue I
    * condemned is gone" from "something else is there now, leave it alone".
    */
-  public clearStateIfMatching(
+  public async clearStateIfMatching(
     matches: (saved: ScrobbleState | null) => boolean,
   ): Promise<{ removed: boolean; remaining: ScrobbleState | null }> {
-    return this.transact((store) => {
+    const marker = markerRaw();
+    const result = await this.transact((store) => {
       const req = store.get(STATE_KEY);
       let removed = false;
       let remaining: ScrobbleState | null = null;
@@ -498,7 +708,7 @@ export default class StateManager {
         const existing = (req.result as ScrobbleState | undefined) ?? null;
         try {
           if (matches(existing)) {
-            store.delete(STATE_KEY);
+            deleteCurrent(store);
             removed = true;
             return;
           }
@@ -520,6 +730,10 @@ export default class StateManager {
         return { removed, remaining };
       };
     });
+    if (result.removed) {
+      clearMarkerIfUnchanged(marker);
+    }
+    return result;
   }
 
   public async hasSavedState(): Promise<boolean> {

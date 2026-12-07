@@ -220,9 +220,17 @@
     >
       <v-card v-if="fileConflict" class="progress-file-conflict">
         <template v-if="fileConflict.reason === 'saved_newer'">
-          <v-card-title class="text-wrap">This browser has newer progress for this import</v-card-title>
+          <v-card-title class="text-wrap">
+            This browser {{ fileConflict.markerOnly ? 'had' : 'has' }} newer progress for this import
+          </v-card-title>
           <v-card-text>
-            Saved here: {{ fileConflict.saved.succeeded }} of {{ fileConflict.saved.total }} scrobbled.
+            <template v-if="fileConflict.markerOnly">
+              The newer progress ({{ fileConflict.saved.succeeded }} of {{ fileConflict.saved.total }} scrobbled)
+              is no longer available in this browser.
+            </template>
+            <template v-else>
+              Saved here: {{ fileConflict.saved.succeeded }} of {{ fileConflict.saved.total }} scrobbled.
+            </template>
             This file: {{ fileConflict.file.succeeded }} of {{ fileConflict.file.total }}.
             Using the file would send the
             {{ fileConflict.saved.succeeded - fileConflict.file.succeeded }} tracks in between
@@ -257,7 +265,7 @@
             {{ fileConflict.reason === 'completed' ? 'Import anyway' : 'Use this file anyway' }}
           </v-btn>
           <v-btn
-            v-if="fileConflict.reason === 'saved_newer'"
+            v-if="fileConflict.reason === 'saved_newer' && !fileConflict.markerOnly"
             color="primary"
             variant="elevated"
             @click="resolveFileConflict('keep_saved')"
@@ -298,7 +306,8 @@ import UploadStepVue from '@/components/UploadStep.vue';
 import LastFm from '@/api/LastFm';
 import ScrobbleStepVue from '@/components/ScrobbleStep.vue';
 import CompleteStepVue from '@/components/CompleteStep.vue';
-import StateManager, { ScrobbleState } from '@/services/StateManager';
+import StateManager, { SavedProgressMarker, savedFingerprint, ScrobbleState } from '@/services/StateManager';
+import SavedSlotTakenError from '@/services/SavedSlotTakenError';
 import NotAProgressFileError from '@/services/NotAProgressFileError';
 import ProgressFileUnreadableError from '@/services/ProgressFileUnreadableError';
 import {
@@ -311,6 +320,9 @@ import BackgroundOffer from '@/components/BackgroundOffer.vue';
 import * as background from '@/services/BackgroundScrobbling';
 import { isJobShown } from '@/services/JobStatus';
 import {
+  currentTakeBackContext, TakeBackContext, takeBackConflict, takeBackOwnershipBlock, takeBackSaveAllowed,
+} from '@/services/TakeBackConflict';
+import {
   beginHandoff, completeHandoff, uploadListFromState, stateFromExport,
   resolveExportedRepeats,
 } from '@/services/BackgroundHandoff';
@@ -318,8 +330,8 @@ import {
   trackEvent, trackError, resetUser, onFeatureFlags, identifyUser,
 } from '@/services/Analytics';
 import {
-  ConflictReason, ProgressCount, findCompletedImport, isSameImport, progressOf, recordCompletedImport,
-  savedProgressConflict,
+  ConflictReason, ProgressCount, findCompletedImport, isSameImport, missingProgressIsNewer,
+  progressOf, recordCompletedImport, savedProgressConflict,
 } from '@/services/ProgressFileConflict';
 
 interface FileConflict {
@@ -329,6 +341,8 @@ interface FileConflict {
   file: ProgressCount;
   saved: ProgressCount | null;
   completedAt: string;
+  /** `saved` is the marker of progress the browser lost, not saved state (#183). */
+  markerOnly: boolean;
 }
 
 /**
@@ -423,6 +437,9 @@ function arrivingToTakeBack(query: Record<string, unknown>): boolean {
 
 /** Job states a take-back can export from (the worker pauses an active one first). */
 const TAKE_BACK_STATES = ['active', 'paused', 'needs_attention', 'needs_reauth', 'dormant'];
+
+/** The saved-progress slot changed between a take-back's check and its save (#217). */
+class TakeBackSlotChangedError extends Error {}
 
 interface ProgressSnapshot {
   scrobbledTracks: number;
@@ -2397,11 +2414,31 @@ export default defineComponent({
      * the server can see that nothing is in flight — no lease held and no
      * batch in `sending`. Quiescence is a server-side fact, so the server is
      * what decides it; the client only retries until it gets an answer.
+     *
+     * It saves into this browser's one saved-progress slot, so it first makes
+     * sure that replaces nothing the user hasn't agreed to (#217): another
+     * import's progress only with Home's consent (`replaces`, the fingerprint
+     * of exactly that save), and never while another handover's records would
+     * be overwritten. The save itself is a compare-and-set against what was
+     * checked here, so a tab saving in between is never written over.
      */
-    async takeBackProgress() {
+    async takeBackProgress(replaces?: string) {
       if (!this.backgroundJob || this.backgroundBusy) { return; }
       this.backgroundBusy = true;
       const jobId = this.backgroundJob.id;
+      const lfmUser = (this.$store.state.lfmApi as LastFm).getUserName();
+      const slotContext = currentTakeBackContext(jobId, lfmUser);
+      const verdict = await this.takeBackSlotCheck(jobId, slotContext, replaces);
+      if (verdict.refused) {
+        trackEvent('background_takeback_refused', { job_id: jobId, reason: verdict.refused });
+        this.errorMessage = verdict.message;
+        this.errorDetails = '';
+        this.showError = true;
+        this.backgroundBusy = false;
+        return;
+      }
+      // What the slot held when checked: the save only lands if it still does.
+      const checkedSlot = verdict.checked;
       /*
         One claim for the whole take-back, not just the export loop.
 
@@ -2493,8 +2530,16 @@ export default defineComponent({
           delete restored.failedDetails;
         }
         // Saved before the job is cancelled. Cancelling first and then failing
-        // to save would destroy the only copy of the queue.
-        await this.stateManager.saveState(restored);
+        // to save would destroy the only copy of the queue. Only over what
+        // was checked above: anything saved since was not agreed to (#217).
+        const wrote = await this.stateManager.saveStateIfMatching(
+          (saved) => (saved ? savedFingerprint(saved) : null) === checkedSlot
+            || takeBackConflict(saved, slotContext) === null,
+          restored,
+        );
+        if (!wrote) {
+          throw new TakeBackSlotChangedError('The progress saved in this browser changed while the tracks were coming back.');
+        }
         /*
           The returned queue carries a *rotated* identity (see
           `stateFromExport`). The store still holds the one the server knows,
@@ -2626,11 +2671,65 @@ export default defineComponent({
         // The job may have been left paused. Say so, and re-read its real
         // state rather than leaving a stale banner on screen.
         await this.refreshBackgroundJob();
-        this.errorMessage = 'Couldn\'t move your progress back. It\'s safe on our server.';
+        this.errorMessage = e instanceof TakeBackSlotChangedError
+          ? 'The progress saved in this browser changed while your tracks were coming back, so nothing was replaced. They\'re safe on our server: try again from the status page.'
+          : 'Couldn\'t move your progress back. It\'s safe on our server.';
         this.errorDetails = (e as Error).message || String(e);
         this.showError = true;
       }
       this.backgroundBusy = false;
+    },
+
+    /**
+     * Whether the take-back may go ahead, decided before anything is paused
+     * or exported (#217): not while another handover's records would be
+     * overwritten, and not over saved progress for another import unless the
+     * user agreed to replace exactly that save (`replaces`). `checked` is the
+     * fingerprint of what the slot held, or null if it was empty, for the
+     * compare-and-set save.
+     */
+    async takeBackSlotCheck(
+      jobId: string,
+      context: TakeBackContext,
+      replaces?: string,
+    ): Promise<{ refused: ''; message: ''; checked: string | null }
+      | { refused: string; message: string; checked: null }> {
+      const block = takeBackOwnershipBlock(jobId, {
+        owner: background.queueOwner(),
+        unresolved: background.getOwnershipUnresolved(),
+      });
+      if (block === 'handover_in_progress') {
+        return {
+          refused: block,
+          message: 'Another tab is handing an import over right now, so nothing was moved. Try again in a few minutes.',
+          checked: null,
+        };
+      }
+      if (block) {
+        return {
+          refused: block,
+          message: 'This browser hasn\'t heard how an earlier move of your tracks ended, so nothing was moved. Reload in a minute and try again.',
+          checked: null,
+        };
+      }
+      let saved: ScrobbleState | null;
+      try {
+        saved = await this.stateManager.loadState();
+      } catch {
+        return {
+          refused: 'saved_unreadable',
+          message: 'Couldn\'t read the progress saved in this browser, so nothing was moved. Your tracks are safe on our server.',
+          checked: null,
+        };
+      }
+      if (!takeBackSaveAllowed(saved, replaces, context)) {
+        return {
+          refused: 'saved_progress',
+          message: 'This browser has saved progress for another import. Choose what to do with it on the status page, then try again.',
+          checked: null,
+        };
+      }
+      return { refused: '', message: '', checked: saved ? savedFingerprint(saved) : null };
     },
 
     /**
@@ -2714,12 +2813,18 @@ export default defineComponent({
         this.hasResumableState = !!result.remaining && !withheldForOwnership;
         return;
       }
+      let hasSaved = false;
       try {
-        this.hasResumableState = await this.stateManager.hasSavedState()
-          && !withheldForOwnership;
+        hasSaved = await this.stateManager.hasSavedState();
+        this.hasResumableState = hasSaved && !withheldForOwnership;
       } catch (e) {
         // Unreadable disk is not a queue to offer.
         this.hasResumableState = false;
+        return;
+      }
+      if (!hasSaved) {
+        // Reports saved progress the browser lost, if it did (#183).
+        this.stateManager.loadStateOrMissing().catch(() => null);
       }
     },
 
@@ -2834,7 +2939,7 @@ export default defineComponent({
         }
         const intent = takeSignInIntent(fresh);
         if (intent && intent.kind === 'takeBack') {
-          await this.takeBackFromIntent(intent.jobId);
+          await this.takeBackFromIntent(intent.jobId, intent.replaces);
           return;
         }
         if (!intent || intent.kind === 'reconnect') {
@@ -2860,7 +2965,7 @@ export default defineComponent({
         if ((this as any)._unmounted || !isUnsentSelection(state, intent.importId)) {
           return;
         }
-        const ready = intent.checkDuplicates
+        const ready = (state as ScrobbleState).duplicatesPending || intent.checkDuplicates
           ? await this.dropQueuedDuplicates(state as ScrobbleState)
           : state;
         if ((this as any)._unmounted) {
@@ -2885,9 +2990,10 @@ export default defineComponent({
      * in and the authority check has answered: takes job `jobId`'s progress
      * back, if that job is still the one listed and can still be exported.
      * Otherwise nothing happens, and a job still shown sends the page back to
-     * Home's status page.
+     * Home's status page. `replaces`: the saved progress the user agreed to
+     * replace (#217).
      */
-    async takeBackFromIntent(jobId: string) {
+    async takeBackFromIntent(jobId: string, replaces?: string) {
       try {
         if (!this.backgroundJob) {
           await this.refreshBackgroundJob();
@@ -2900,7 +3006,7 @@ export default defineComponent({
         if ((this as any)._unmounted || !job || job.id !== jobId || !exportable) {
           return;
         }
-        await this.takeBackProgress();
+        await this.takeBackProgress(replaces);
       } finally {
         this.takingBack = false;
       }
@@ -2975,10 +3081,17 @@ export default defineComponent({
      * Returns the queue to send, or null to restore nothing: every play was
      * already on Last.fm, the user has moved on, or the saved selection is no
      * longer this one (another tab). If the check itself fails, the queue is
-     * sent unfiltered, as the upload step does.
+     * sent unfiltered, as the upload step does. Either way the saved
+     * selection's `duplicatesPending` is cleared, since the check it records
+     * has had its turn (#184).
+     *
+     * Runs on the way back from Last.fm (on Upload) or for a resume of a
+     * selection whose intent was lost (on Upload, or Choose for #102's
+     * prompt), so "moved on" means left the step it started on.
      */
     async dropQueuedDuplicates(state: ScrobbleState): Promise<ScrobbleState | null> {
       const id = state.importId || '';
+      const step = this.currentStep;
       const gone = () => !!(this as any)._unmounted;
       const stillOurs = async (): Promise<boolean> => {
         try {
@@ -3000,7 +3113,7 @@ export default defineComponent({
           checkError = e;
         }
         // The user started something else while it ran, or left the page.
-        if (this.currentStep > 2 || gone()) {
+        if (this.currentStep !== step || gone()) {
           return null;
         }
         if (!checked || checked.duplicateCount === 0) {
@@ -3012,7 +3125,23 @@ export default defineComponent({
             this.errorDetails = (checkError as Error).message || String(checkError);
             this.showError = true;
           }
-          return state;
+          if (!state.duplicatesPending) {
+            return state;
+          }
+          const ready = { ...state, duplicatesPending: false };
+          try {
+            // Refuses a different import and anything further along.
+            if (!await this.persist(() => this.stateManager.saveStateIfAhead(ready))) {
+              return null;
+            }
+          } catch (e) {
+            if (!(await stillOurs())) {
+              return null;
+            }
+            // The first checkpoint drops the flag anyway.
+            trackError('scrobblify.deferredDuplicates', e);
+          }
+          return gone() || this.currentStep !== step ? null : ready;
         }
         const { unique, duplicateCount } = checked;
         if (unique.length === 0) {
@@ -3031,6 +3160,7 @@ export default defineComponent({
         }
         const filtered: ScrobbleState = {
           ...state,
+          duplicatesPending: false,
           tracks: StateManager.serializeScrobbles(unique),
           totalTracks: unique.length,
           originalTotalTracks: unique.length,
@@ -3051,7 +3181,7 @@ export default defineComponent({
           trackError('scrobblify.deferredDuplicates', e);
           wrote = true;
         }
-        if (!wrote || gone()) {
+        if (!wrote || gone() || this.currentStep !== step) {
           return null;
         }
         this.skippedDuplicates = duplicateCount;
@@ -3098,7 +3228,7 @@ export default defineComponent({
      * this page (to Last.fm, or to the worker's sign-in) that nothing in
      * memory survives. Returns null, having said why, when it refuses or fails.
      */
-    async saveSelectionBeforeLeaving(): Promise<ScrobbleState | null> {
+    async saveSelectionBeforeLeaving(checkDuplicates = false): Promise<ScrobbleState | null> {
       /*
         This save replaces whatever progress is saved here, and the
         confirmation only asks about saved progress `savedProgress` knows of.
@@ -3112,27 +3242,9 @@ export default defineComponent({
           : 'One moment, still getting ready.';
         return null;
       }
-      if (!this.savedProgress) {
-        let saved: ScrobbleState | null = null;
-        try {
-          saved = await this.stateManager.loadState();
-        } catch (e) {
-          // Unreadable, so there is nothing it could be replacing that a
-          // resume could reach either.
-        }
-        const newId = (this.$store.state.importId as string) || '';
-        if (saved && (!newId || (saved.importId || '') !== newId)) {
-          this.errorMessage = 'You have saved progress that would be replaced. '
-            + 'Go back and choose Resume or Start over.';
-          this.errorDetails = '';
-          this.showError = true;
-          // So the next press of Scrobble asks about it.
-          await this.exposeSavedStateUnlessStale(
-            'send_refused',
-            !!background.getOwnershipUnresolved() || !!background.queueOwner(),
-          );
-          return null;
-        }
+      const checked = await this.slotForNewRun();
+      if (!checked) {
+        return null;
       }
       const snapshot: ProgressSnapshot = {
         scrobbledTracks: 0,
@@ -3145,8 +3257,19 @@ export default defineComponent({
         dailyCount: 0,
       };
       try {
-        const state = this.buildState(snapshot);
-        await this.persist(() => this.stateManager.saveState(state));
+        // The duplicate check is owed once signed in, even if no intent carries it (#184).
+        const state: ScrobbleState = { ...this.buildState(snapshot), duplicatesPending: checkDuplicates };
+        // Over what was checked just now, never over a save since (#218).
+        this.setRunSlot(checked.slot);
+        try {
+          await this.saveRunState(state);
+        } catch (e) {
+          if (!(e instanceof SavedSlotTakenError)) {
+            throw e;
+          }
+          await this.refuseToReplaceSaved();
+          return null;
+        }
         return state;
       } catch (e) {
         trackError('scrobblify.saveBeforeSignIn', e);
@@ -3155,6 +3278,40 @@ export default defineComponent({
         this.showError = true;
         return null;
       }
+    },
+    /**
+     * What a new selection's run may replace, read when it is confirmed:
+     * `slot`, the saved progress there now (null when none), or null having
+     * said why not. Saved progress for another import the confirmation didn't
+     * ask about (`savedProgress` null: the resume prompt was withheld, or
+     * another tab saved since) is refused (#102); anything else is the run's
+     * to replace, and nothing saved after this (#218, `beginRunSlot`).
+     */
+    async slotForNewRun(): Promise<{ slot: ScrobbleState | null } | null> {
+      let saved: ScrobbleState | null = null;
+      try {
+        saved = await this.stateManager.loadState();
+      } catch (e) {
+        // Unreadable, so there is nothing it could be replacing that a
+        // resume could reach either.
+      }
+      const newId = (this.$store.state.importId as string) || '';
+      if (!this.savedProgress && saved && (!newId || (saved.importId || '') !== newId)) {
+        await this.refuseToReplaceSaved();
+        return null;
+      }
+      return { slot: saved };
+    },
+    async refuseToReplaceSaved() {
+      this.errorMessage = 'You have saved progress that would be replaced. '
+        + 'Go back and choose Resume or Start over.';
+      this.errorDetails = '';
+      this.showError = true;
+      // So the next press of Scrobble asks about it.
+      await this.exposeSavedStateUnlessStale(
+        'send_refused',
+        !!background.getOwnershipUnresolved() || !!background.queueOwner(),
+      );
     },
     async prepareRecoveryConfirm(compare: boolean): Promise<'ready' | 'changed' | 'blocked'> {
       if (this.sendingBlocked || (this as any)._unmounted) { return 'blocked'; }
@@ -3245,7 +3402,7 @@ export default defineComponent({
         abandoned sign-in leaves it as saved progress for next time.
       */
       if (!api.isAuthenticated()) {
-        const state = await this.saveSelectionBeforeLeaving();
+        const state = await this.saveSelectionBeforeLeaving(this.$store.state.deferredDuplicateCheck as boolean);
         if (state) {
           startSignIn(api, {
             kind: 'send',
@@ -3256,8 +3413,13 @@ export default defineComponent({
         return;
       }
       // The user chose to start over, so the saved progress is no longer on
-      // offer; this run's first save replaces it.
+      // offer; this run's first save replaces it, but nothing saved later (#218).
+      const checked = await this.slotForNewRun();
+      if (!checked) {
+        return;
+      }
       this.hasResumableState = false;
+      this.setRunSlot(checked.slot);
       this.currentStep = 4;
     },
     async resumeFromSaved() {
@@ -3277,7 +3439,27 @@ export default defineComponent({
       try {
         const state = await this.stateManager.loadState();
         if (!state) { return; }
-        this.restoreFromState(state, 'saved');
+        /*
+          A selection saved before a sign-in that never carried it on (#184):
+          the duplicate check it was promised runs now, signed in as its user,
+          with the same compare-and-set writes as on the way back from
+          Last.fm. Signed out, `restoreFromState` refuses and the flag waits.
+        */
+        const api = this.$store.state.lfmApi as LastFm;
+        const canCheck = api.isAuthenticated()
+          && (!state.userName || !api.getUserName() || state.userName === api.getUserName());
+        if (state.duplicatesPending && canCheck && !state.importId) {
+          this.errorMessage = 'Could not safely check this selection for duplicates. Please select your tracks again.';
+          this.errorDetails = '';
+          this.showError = true;
+          return;
+        }
+        const ready = state.duplicatesPending && canCheck && isUnsentSelection(state, state.importId || '')
+          ? await this.dropQueuedDuplicates(state)
+          : state;
+        if (ready && !this.authorityPending && !this.authorityUnknown && !this.ownershipBlocked) {
+          this.restoreFromState(ready, 'saved');
+        }
       } catch (e) {
         trackError('scrobblify.resumeFromSaved', e);
         this.errorMessage = 'Failed to load your saved progress.';
@@ -3344,14 +3526,24 @@ export default defineComponent({
      */
     async askAboutProgressFile(state: ScrobbleState, source: string): Promise<boolean> {
       let saved: ScrobbleState | null = null;
-      if (this.hasResumableState) {
-        try {
-          saved = await this.stateManager.loadState();
-        } catch {
-          // Unreadable saved state is nothing to protect.
-        }
+      let missing: SavedProgressMarker | null = null;
+      try {
+        const read = await this.stateManager.loadStateOrMissing();
+        saved = this.hasResumableState ? read.state : null;
+        missing = read.missing;
+      } catch {
+        // Unreadable saved state is nothing to protect.
       }
       let reason: ConflictReason | null = saved ? savedProgressConflict(saved, state) : null;
+      /*
+        The browser dropped saved progress it had (#183). Only newer progress
+        for this same import is worth a word then: anything else is gone
+        already, so the file replaces nothing more.
+      */
+      let markerOnly = !!missing && missingProgressIsNewer(missing, state);
+      if (markerOnly) {
+        reason = 'saved_newer';
+      }
       let completedAt = '';
       // Saved progress for this same import means it was started again since
       // it finished, so only a different (or no) saved import is checked.
@@ -3360,18 +3552,24 @@ export default defineComponent({
         if (completed) {
           reason = 'completed';
           completedAt = completed.completedAt;
+          markerOnly = false;
         }
       }
       if (!reason) {
         return false;
+      }
+      let savedCount: ProgressCount | null = saved ? progressOf(saved) : null;
+      if (markerOnly && missing) {
+        savedCount = { succeeded: missing.originalSucceededCount, total: missing.originalTotalTracks };
       }
       this.fileConflict = markRaw({
         reason,
         state,
         source,
         file: progressOf(state),
-        saved: saved ? progressOf(saved) : null,
+        saved: savedCount,
         completedAt,
+        markerOnly,
       });
       trackEvent('progress_file_conflict_shown', this.fileConflictProps());
       return true;
@@ -3385,6 +3583,7 @@ export default defineComponent({
         file_total_tracks: c.file.total,
         saved_succeeded: c.saved ? c.saved.succeeded : null,
         saved_total_tracks: c.saved ? c.saved.total : null,
+        saved_missing: c.markerOnly,
       };
     },
     resolveFileConflict(choice: 'use_file' | 'keep_saved' | 'cancel') {
@@ -3522,6 +3721,8 @@ export default defineComponent({
       this.$store.commit('setOriginalTotalTracks', state.originalTotalTracks || state.totalTracks);
       this.hasResumableState = false;
       this.resumeSignInMessage = '';
+      // What this run may replace: what the slot holds now (#218).
+      this.beginRunSlot();
       // Skip to scrobble step (step 4)
       this.currentStep = 4;
 
@@ -3586,9 +3787,25 @@ export default defineComponent({
         // tracker simply starts from an empty window.
       }
     },
+    /**
+     * The resume banner's Discard. Reported, with what it discarded, because
+     * without it a user deleting their progress looked exactly like the
+     * browser losing it (#183).
+     */
     async clearSavedState() {
       try {
-        await this.persist(() => this.stateManager.clearState());
+        const discarded: { state: ScrobbleState | null } = { state: null };
+        const { removed } = await this.persist(() => this.stateManager.clearStateIfMatching((saved) => {
+          discarded.state = saved;
+          return !!saved;
+        }));
+        if (removed && discarded.state) {
+          const count = progressOf(discarded.state);
+          trackEvent('saved_progress_discarded', {
+            saved_total_succeeded: count.succeeded,
+            saved_original_total_tracks: count.total,
+          });
+        }
       } catch (e) {
         // Not critical — continue anyway
       }
@@ -3608,9 +3825,74 @@ export default defineComponent({
       self._persistQueue = next;
       return next;
     },
+    /*
+      A run never writes over, or deletes, progress it didn't start with
+      (#218). The slot is shared by every tab, and `persist` only orders this
+      page's own writes: a run confirmed here with nothing saved used to
+      overwrite (checkpoint, stop) or delete (completion) another import a
+      sibling tab saved meanwhile.
+
+      So when a run starts (`slotForNewRun` as a selection is confirmed,
+      `restoreFromState` for a resume), the slot's content is what it may
+      replace: the user agreed to that (Start over, a progress file over other
+      progress) or it is the run's own queue. Every run save is then a compare-and-set that writes only over an
+      empty slot, the same import, or exactly that save, and the run's own
+      last write after that. Anything else is left alone and the save fails,
+      which the scrobble step shows (`.save-failed`) with the progress file as
+      the way out. Counts never decide it, so blind mode's assumed plays
+      (#224) change nothing here.
+    */
+    beginRunSlot() {
+      const self = this as any;
+      self._runSlot = undefined;
+      self._runSlotReady = this.stateManager.loadState().then(
+        (saved) => { self._runSlot = saved ? savedFingerprint(saved) : null; },
+        () => { self._runSlot = null; },
+      );
+    },
+    /** `beginRunSlot` for a slot already read. */
+    setRunSlot(slot: ScrobbleState | null) {
+      const self = this as any;
+      self._runSlot = slot ? savedFingerprint(slot) : null;
+      self._runSlotReady = Promise.resolve();
+    },
+    /** Whether this run may replace or delete `saved` (see `beginRunSlot`). Synchronous. */
+    runMayReplace(saved: ScrobbleState | null, importId: string): boolean {
+      if (!saved) {
+        return true;
+      }
+      if (importId && (saved.importId || '') === importId) {
+        return true;
+      }
+      const slot = (this as any)._runSlot as string | null | undefined;
+      return !!slot && savedFingerprint(saved) === slot;
+    },
+    /** A run's save: refused with `SavedSlotTakenError` over another import (#218). */
+    async saveRunState(state: ScrobbleState): Promise<void> {
+      const self = this as any;
+      await self._runSlotReady;
+      const wrote = await this.persist(async () => {
+        const put = await this.stateManager.saveStateIfMatching(
+          (saved) => this.runMayReplace(saved, state.importId || ''),
+          state,
+        );
+        if (put) {
+          self._runSlot = savedFingerprint(state);
+        }
+        return put;
+      });
+      if (!wrote) {
+        throw new SavedSlotTakenError();
+      }
+    },
     async onScrobbleComplete() {
       try {
-        await this.persist(() => this.stateManager.clearState());
+        // Only this run's own saved progress (#218).
+        const importId = (this.$store.state.importId as string) || '';
+        await (this as any)._runSlotReady;
+        await this.persist(() => this.stateManager.clearStateIfMatching(
+          (saved) => !!saved && this.runMayReplace(saved, importId),
+        ));
       } catch (e) {
         // Not critical — continue anyway
       }
@@ -3737,7 +4019,7 @@ export default defineComponent({
     async onAutoSave(info: ProgressSnapshot) {
       try {
         const state = this.buildState(info);
-        await this.persist(() => this.stateManager.saveState(state));
+        await this.saveRunState(state);
         trackEvent('session_saved', this.saveProps(info, true));
       } catch (e) {
         trackError('scrobblify.onAutoSave', e);
@@ -3790,7 +4072,7 @@ export default defineComponent({
       try {
         // Built before the first await, so it captures the queue as it is now.
         const state = this.buildState(info);
-        await this.persist(() => this.stateManager.saveState(state));
+        await this.saveRunState(state);
       } catch (e) {
         const self = this as any;
         if (!self._checkpointErrorReported) {
@@ -3810,7 +4092,7 @@ export default defineComponent({
       */
       let saveError: unknown = null;
       try {
-        await this.persist(() => this.stateManager.saveState(state));
+        await this.saveRunState(state);
       } catch (e) {
         saveError = e;
         trackError('scrobblify.onSaveAndExit', e);

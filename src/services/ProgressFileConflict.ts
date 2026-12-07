@@ -1,4 +1,4 @@
-import { ScrobbleState } from '@/services/StateManager';
+import { SavedProgressMarker, ScrobbleState } from '@/services/StateManager';
 
 /*
   Importing a progress file replaces this browser's single saved-progress slot
@@ -75,6 +75,16 @@ export function savedProgressConflict(saved: ScrobbleState, file: ScrobbleState)
   }
   // Nothing scrobbled yet means nothing to lose by replacing it.
   return savedCount.succeeded > 0 ? 'other_import' : null;
+}
+
+/**
+ * Whether progress this browser lost (#183), as its marker remembers it, is
+ * newer than `file` for the same import: importing the file would re-send
+ * what lies in between.
+ */
+export function missingProgressIsNewer(marker: SavedProgressMarker, file: ScrobbleState): boolean {
+  return sameImport({ ...marker, importId: marker.importId || undefined }, identityOf(file))
+    && marker.originalSucceededCount > progressOf(file).succeeded;
 }
 
 function readCompleted(): CompletedImport[] {

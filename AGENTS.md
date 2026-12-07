@@ -251,6 +251,25 @@ dialog didn't ask about (withheld prompt, another tab) with "Go back and choose
 Resume or Start over". Importing an *older progress file* over
 newer saved progress is the next paragraph (#124).
 
+**Nor does a run replace or delete progress saved since it started** (#218).
+`persist()` only orders one page's writes, so a run confirmed with nothing
+saved used to overwrite (checkpoint, stop) or delete (completion) another
+import a sibling tab saved meanwhile. When a run starts (`slotForNewRun` as
+the selection is confirmed, `beginRunSlot` from `restoreFromState`), the
+slot's content is what it may replace: the user agreed to that (Start over,
+a progress file over other progress), or it is the run's own queue. Every run
+save (`saveRunState`: checkpoint, stop, Save Progress & Leave) is then a
+compare-and-set (`StateManager.saveStateIfMatching`) that writes only over an
+empty slot, the same `importId`, exactly that save (`savedFingerprint`:
+import id, `savedAt`, count) or the run's own last write; completion's clear
+is the same test through `clearStateIfMatching`. A refused save throws
+`SavedSlotTakenError`: the scrobble step's `.save-failed` alert adds
+"Another tab saved progress for a different import here, and it was left as
+it is.", a stop reports `auto_saved: false`, and the error is reported as
+`scrobblify.onCheckpoint` / `scrobblify.onAutoSave` /
+`scrobblify.onSaveAndExit` with that name. Counts never decide it, so blind
+mode (#224) changes nothing here. Since 2026-12.
+
 **An imported progress file never silently loses or repeats progress** (#124).
 Before restoring a file, `askAboutProgressFile` (`src/services/ProgressFileConflict.ts`)
 compares it with the saved progress and opens a dialog when:
@@ -272,7 +291,29 @@ and `progress_file_conflict_choice` (`choice`: `use_file` / `keep_saved` /
 `file_total_tracks`, `saved_succeeded`, `saved_total_tracks`. Before 2026-11-16
 a `session_resumed` with `source` `file`/`zip` at lower `completion_pct` than
 the user's previous event is this bug. Background-worker completions are not
-recorded, and a device with no local state has nothing to compare against.
+recorded.
+
+**A browser that lost its saved progress still warns** (#183). Every save
+also writes a small localStorage marker (`scrobblify.savedProgressMarker`:
+`importId`, `userName`, `originalSucceededCount`, `originalTotalTracks`,
+`savedAt`; an older save's marker never replaces a newer one's), and every
+write or delete of the saved record also writes an `intact` key in the same
+IndexedDB transaction, which nothing deletes. When the record is missing,
+`loadStateOrMissing` reads `intact` in the same transaction: present means
+the progress was cleared on purpose (by any tab, whatever the marker says,
+since a tab's marker write can land after another tab's clear); absent, with
+a marker, means the browser dropped the database (eviction, a privacy tool),
+and it emits `saved_progress_missing` (`marker_age_hours`,
+`saved_total_succeeded`, `saved_original_total_tracks`) once per marker per
+page load. `askAboutProgressFile` then compares an imported file with the
+marker, so an older file for the same import still gets `saved_newer`
+("This browser had newer progress for this import…", no Keep button, since
+there is nothing to keep), with `saved_missing: true` on both conflict
+events. The resume banner's **Discard** emits `saved_progress_discarded`
+(`saved_total_succeeded`, `saved_original_total_tracks`); before 2026-12 it
+emitted nothing, so a Discard looked exactly like data loss. A device with no
+local state at all (localStorage gone too) still has nothing to compare
+against.
 To keep files fresh, progress files are named `scrobblify-progress-YYYY-MM-DD-HHMM.json`
 (local time), and a stopped run's paused panel has a **Download progress file**
 button (`progress_file_downloaded`, same properties as `session_saved`) that
@@ -468,7 +509,7 @@ reached in-app by a user who is already signed in records an intent with
 | `send` (`importId`, `checkDuplicates`) | Confirming "Scrobble N tracks?" while signed out, on the tab path ("Start scrobbling", "scrobble locally") | The saved selection is restored onto Send |
 | `resume` | Home's Continue: through Last.fm when not signed in as the progress's owner, in-app when signed in; the sign-in banner's button after a refused *saved* resume | `resumeFromSaved`, which refuses by itself while sending is withheld |
 | `reconnect` | Home's "Re-connect to last.fm" while signed out, only when no worker is configured or its sign-in couldn't start; the sign-in banner's button after a refused progress file (#153) | Nothing; the resume banner takes over, or a server job sends the page to Home's status page |
-| `takeBack` (`jobId`) | The status page's "Scrobble the rest locally" (since 2026-11-22): in-app when this browser has a Last.fm session, else through Last.fm after the explainer | `takeBackFromIntent`: the job's progress is taken back if that job is still listed and can be exported; otherwise nothing (see "Home is the status page") |
+| `takeBack` (`jobId`, `replaces`) | The status page's "Scrobble the rest locally" (since 2026-11-22): in-app when this browser has a Last.fm session, else through Last.fm after the explainer | `takeBackFromIntent`: the job's progress is taken back if that job is still listed and can be exported, replacing only the saved progress `replaces` names (#217); otherwise nothing (see "Home is the status page") |
 
 The server path records no intent and never signs in to the browser
 application: it goes to Last.fm through the handoff (the worker's
@@ -564,7 +605,17 @@ with `clearStateIfMatching`. It gives up if the user has left Upload. If the
 check fails, the queue is sent unfiltered with the upload step's error dialog;
 if only the write fails, the filtered queue is sent from memory and checkpoints
 save it. Both report `scrobblify.deferredDuplicates`. A signed-in user's check
-still runs during upload, as before. **The server path never runs the deferred
+still runs during upload, as before. **The owed check is saved with the
+selection** (#184): the selection saved before the redirect carries
+`duplicatesPending: true`, so a sign-in whose intent is never acted on (the
+tab died, the trip was abandoned, the intent expired) doesn't lose it.
+Resuming that selection (`resumeFromSaved`, signed in as its user) runs
+`dropQueuedDuplicates` first, with the same compare-and-set writes, and every
+write of the checked queue sets it `false`, whether the check found
+duplicates, none, or failed. Before 2026-12, a `session_resumed`
+(`source: saved`) at 0 after `upload_parse_completed`
+`duplicates_deferred: true` with no `selection_resumed_after_sign_in` was a
+selection sent unchecked. **The server path never runs the deferred
 check**: a signed-out user who chooses "Let Scrobblify scrobble for me (beta)" hands
 over the queue unfiltered, because it is committed at preflight (its digest
 and count), before the worker's callback says who the user is. Re-dated plays,
@@ -1689,6 +1740,29 @@ Scrobblify a second time, since the worker's sign-in can't scrobble from the
 browser). The explainer emits `move_back_explainer_shown` and
 `move_back_explainer_choice` (`choice`: `continue` / `cancel`; closing it any
 other way counts as `cancel`).
+
+**The take-back never replaces another import's saved progress unasked**
+(#217, since 2026-12). It saves into the one saved-progress slot, and used to
+write over whatever was there. When this browser has saved progress for
+another import (`takeBackConflict` in `src/services/TakeBackConflict.ts`),
+Home first opens "Replace saved progress?" with its counts: **Keep it**
+(nothing moves), **Download it, then replace** (its progress file first) or
+**Replace it**; closing it keeps it. It emits `takeback_conflict_shown` and
+`takeback_conflict_choice` (`choice`: `keep` / `download` / `replace`), both
+with `saved_total_succeeded` and `saved_original_total_tracks`. A copy of
+this job's own queue (the handed-over import, or a stale snapshot condemned
+for this job) is replaced without asking, as before. The answer travels in
+the intent as `replaces`, the `savedFingerprint` of exactly that save, and
+`takeBackProgress` checks again before pausing or exporting anything
+(`takeBackSlotCheck`). It refuses, emitting `background_takeback_refused`
+(`reason`), when the slot holds another import it wasn't allowed to replace
+(`saved_progress`), the slot can't be read (`saved_unreadable`), a tab is
+freezing a queue to hand it over (`handover_in_progress`), or a take-back of
+another job is unresolved (`unresolved_other`). The save itself is a
+compare-and-set against the slot as checked, so a tab saving in between is
+never written over: the take-back then fails with "The progress saved in
+this browser changed while your tracks were coming back…", its export claim
+kept for a retry from the status page.
 
 On `/scrobble`, `takingBack` is set before the first render
 (`arrivingToTakeBack`): it keeps the page from going back to Home, quiets
