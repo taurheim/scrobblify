@@ -1382,8 +1382,11 @@ authorises, at its callback:
   transaction: an exchange whose handoff was ended meanwhile stores no job
   and no key and answers `superseded` (or `expired` when the reaper ended it,
   #191, which used to leave a `pending` job holding the account and key for
-  good). Junk or another account's token leaves a stalled exchange alone and
-  answers `bad_state`. A replay used to cost no Last.fm call; now each
+  good). If creation wins after the reaper read the handoff, `failHandoff`
+  cancels the newly linked job using the link read inside its failure batch,
+  not the earlier snapshot's `job_id`, and destroys its key in that same
+  transaction. Junk or another account's token leaves a stalled exchange
+  alone and answers `bad_state`. A replay used to cost no Last.fm call; now each
   token other than the winner's costs an `auth.getSession`, so a handoff
   asks about at most three of them (`MAX_OTHER_TOKEN_EXCHANGES`, counted in
   `exchange_attempts`) and refuses the rest unasked. Whoever holds the state

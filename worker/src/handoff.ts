@@ -728,16 +728,15 @@ export async function failHandoff(
       ],
     },
   ];
-  if (handoff.job_id) {
-    statements.push({
-      query: `UPDATE jobs
-                 SET state = 'cancelled', live_username = NULL, state_reason = ?,
-                     session_key_ct = NULL, session_key_iv = NULL, updated_at = ?
-               WHERE id = ? AND state = 'pending'
-                 AND EXISTS (SELECT 1 FROM handoffs WHERE id = ? AND state = 'failed')`,
-      params: [reason, nowSec, handoff.job_id, handoffId],
-    });
-  }
+  // Creation may have linked a job since the read above; use the transaction's link.
+  statements.push({
+    query: `UPDATE jobs
+               SET state = 'cancelled', live_username = NULL, state_reason = ?,
+                   session_key_ct = NULL, session_key_iv = NULL, updated_at = ?
+             WHERE state = 'pending'
+               AND id = (SELECT job_id FROM handoffs WHERE id = ? AND state = 'failed')`,
+    params: [reason, nowSec, handoffId],
+  });
   const results = await sql.batch(statements);
   return results[0].changes > 0;
 }

@@ -649,20 +649,41 @@ async function main() {
       && job.state === 'cancelled' && job.session_key_ct === null, { handoff: handoff.state, job: job.state });
   }
 
-  {
+  for (const [label, username] of [['named', 'alice'], ['anonymous', '']] as const) {
     // Not only a second approval: the reaper can end a handoff mid-exchange.
-    const h = await approvedOnce('alice', { 'tok-a': 'alice' }, ['tok-a']);
+    const h = await approvedOnce(username, { 'tok-a': 'alice' }, ['tok-a']);
     const first = h.callback('tok-a', NOW + 3590);
     await h.lastfm.waitHeld('tok-a');
     check('(the reaper ends the exchanging handoff)', await reapExpiredHandoffs(h.db, NOW + 3600) === 1);
     h.lastfm.release('tok-a');
     const a = await first;
-    const leftover = await h.db.all<any>(
-      'SELECT id FROM jobs WHERE live_username IS NOT NULL OR session_key_ct IS NOT NULL',
-    );
-    check('an exchange the reaper ended stores no job and no key',
-      !a.ok && leftover.length === 0, { a, leftover });
-    check('and leaves the account free', await liveFor(h.db, 'alice') === null);
+    const leftover = await anyJobs(h.db);
+    check(`an exchange the reaper ended stores no job and no key (${label}, #191)`,
+      !a.ok && a.reason === 'expired' && leftover.length === 0, { a, leftover });
+    check(`and leaves the account free (${label}, #191)`, await liveFor(h.db, 'alice') === null);
+  }
+
+  {
+    // The reaper read job_id = NULL, but creation wins before its failure batch.
+    const h = await approvedOnce('alice', { 'tok-a': 'alice' }, ['tok-a']);
+    const first = h.callback('tok-a', NOW + 3590);
+    await h.lastfm.waitHeld('tok-a');
+    const originalBatch = h.db.batch.bind(h.db);
+    h.db.batch = async (statements) => {
+      if (statements[0].query.includes("SET state = 'failed'")) {
+        h.db.batch = originalBatch;
+        h.lastfm.release('tok-a');
+        const created = await first;
+        check('creation wins after the reaper read the handoff (#191)', created.ok, created);
+      }
+      return originalBatch(statements);
+    };
+    check('the reaper then fails that handoff (#191)', await reapExpiredHandoffs(h.db, NOW + 3600) === 1);
+    const jobs = await anyJobs(h.db);
+    check('the reaper cancels the newly linked job and destroys its key (#191)',
+      jobs.length === 1 && jobs[0].state === 'cancelled'
+      && jobs[0].session_key_ct === null && jobs[0].live_username === null, jobs);
+    check('the account is free when creation wins the race (#191)', await liveFor(h.db, 'alice') === null);
   }
 
   console.log('\n-- callback: rejections --');
