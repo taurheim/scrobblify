@@ -7,18 +7,23 @@
  * sending a batch and recording that it sent it.
  */
 import { DatabaseSync } from 'node:sqlite';
-import { schemaSql } from './schema';
+import { schemaSql, blobSchemaSql } from './schema';
 import {
   Sql, SqlResult, JobRow, readControl,
   REPEATABLE_WINDOW_SECONDS, REPEATABLE_HANDOFF_WINDOW_SECONDS, unresolvedSeconds,
 } from '../src/store';
 import { BlobStore, gzip, uploadChunk } from '../src/chunks';
+import { SqlBlobs } from '../src/blobs';
+import { D1Sql, D1Database } from '../src/d1';
 import { encryptCredential, sha256Hex, randomId } from '../src/crypto';
 import { ALGORITHM_VERSION, MAX_TRACKS_PER_JOB } from '../src/handoff';
 import { assignTimestamps } from '../src/timestamps';
-import { utcDayStartSec, nextUtcDayStartSec, BLIND_DAILY_TARGET } from '../../src/shared/lastfm/dailyCap';
+import {
+  utcDayStartSec, nextUtcDayStartSec, LASTFM_DAILY_CAP, BLIND_DAILY_TARGET,
+} from '../../src/shared/lastfm/dailyCap';
 import {
   runTick,
+  TickReport,
   SchedulerEnv,
   DAILY_CAP_BACKOFF_SECONDS,
   DAY_RESUME_OFFSET_SECONDS,
@@ -230,6 +235,218 @@ class FakeLastFm {
   }
 }
 
+/**
+ * Workers Free allows 50 D1 queries per invocation, and the cron tick shares
+ * them with the handoff reaper (#211). D1 counts each `all`/`first`/`run` and
+ * each `batch` (however many statements) as one query
+ * (https://developers.cloudflare.com/d1/platform/limits/), so this counts at
+ * the D1 binding, under the production adapters: `D1Sql` for the main
+ * database and `SqlBlobs` over another `D1Sql` for the blobs. Past the limit
+ * it throws, as D1 does, so a write cut off after a send shows up as a lost
+ * outcome rather than only as a number.
+ */
+const INVOCATION_QUERY_LIMIT = 50;
+
+class QueryMeter {
+  public used = 0;
+
+  public limit = Infinity;
+
+  spend(n: number) {
+    this.used += n;
+    if (this.used > this.limit) {
+      throw new Error('Too many API requests by single Worker invocation');
+    }
+  }
+}
+
+function changesOf(db: DatabaseSync, apply: () => void): number {
+  const total = () => Number((db.prepare('SELECT total_changes() AS n').get() as any).n);
+  const before = total();
+  apply();
+  return total() - before;
+}
+
+/** A D1 prepared statement over node:sqlite, metered when it executes. */
+class CountingStatement {
+  constructor(
+    private db: DatabaseSync,
+    private meter: QueryMeter,
+    private query: string,
+    private params: unknown[] = [],
+  ) {}
+
+  bind(...values: unknown[]) {
+    return new CountingStatement(this.db, this.meter, this.query, values);
+  }
+
+  async all<T>() {
+    this.meter.spend(1);
+    return { results: this.db.prepare(this.query).all(...(this.params as any[])) as T[] };
+  }
+
+  async first<T>() {
+    this.meter.spend(1);
+    return (this.db.prepare(this.query).get(...(this.params as any[])) ?? null) as T | null;
+  }
+
+  async run() {
+    this.meter.spend(1);
+    return { meta: { changes: this.apply() } };
+  }
+
+  /** Executes without metering, for a batch that was metered as a whole. */
+  apply(): number {
+    return changesOf(this.db, () => { this.db.prepare(this.query).run(...(this.params as any[])); });
+  }
+}
+
+class CountingD1 implements D1Database {
+  constructor(private db: DatabaseSync, private meter: QueryMeter) {}
+
+  prepare(query: string) {
+    return new CountingStatement(this.db, this.meter, query);
+  }
+
+  async batch(statements: any[]) {
+    this.meter.spend(1);
+    // D1 batches are atomic.
+    this.db.exec('BEGIN');
+    try {
+      const out = (statements as CountingStatement[]).map((s) => ({ meta: { changes: s.apply() } }));
+      this.db.exec('COMMIT');
+      return out;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  async exec(query: string) {
+    this.db.exec(query);
+  }
+}
+
+/**
+ * Last.fm with a library per user, so several jobs' reads each see only their
+ * own plays. A job's user is the session key's suffix.
+ */
+class LibraryLastFm extends FakeLastFm {
+  public libraries = new Map<string, { artist: string; track: string; timestampSec: number }[]>();
+
+  /** Scrobbles already on a user's day from elsewhere, keyed `user:daySec`. */
+  public elsewhere = new Map<string, number>();
+
+  /** Entries sent per user, repeats included. */
+  public sentPerUser = new Map<string, number>();
+
+  library(user: string) {
+    let lib = this.libraries.get(user);
+    if (!lib) {
+      lib = [];
+      this.libraries.set(user, lib);
+    }
+    return lib;
+  }
+
+  async scrobbleBatch(entries: ScrobbleEntry[], sessionKey: string): Promise<BatchScrobbleResult> {
+    const result = await super.scrobbleBatch(entries, sessionKey);
+    const user = sessionKey.replace(/^sk-/, '');
+    this.sentPerUser.set(user, (this.sentPerUser.get(user) ?? 0) + entries.length);
+    const lib = this.library(user);
+    result.outcomes.forEach((o, i) => {
+      const e = entries[i];
+      if (o.accepted && o.present && !lib.some((p) => p.artist === e.artist && p.track === e.track
+        && p.timestampSec === e.timestampSec)) {
+        lib.push({ artist: e.artist, track: e.track, timestampSec: e.timestampSec });
+      }
+    });
+    return result;
+  }
+
+  async countScrobbles(username: string, fromSec: number) {
+    this.countCalls += 1;
+    if (this.readsRefused) {
+      throw new Error(PRO_REQUIRED);
+    }
+    const day = utcDayStartSec(fromSec);
+    return this.library(username).filter((p) => utcDayStartSec(p.timestampSec) === day).length
+      + (this.elsewhere.get(`${username}:${day}`) ?? 0);
+  }
+
+  async getRecentTracks(username = '', fromSec = 0, toSec = Infinity) {
+    this.recentCalls += 1;
+    if (this.readsRefused) {
+      throw new Error(PRO_REQUIRED);
+    }
+    return this.library(username)
+      .filter((p) => p.timestampSec >= fromSec && p.timestampSec <= toSec)
+      .sort((a, b) => b.timestampSec - a.timestampSec)
+      .slice(0, 200);
+  }
+}
+
+/** Shared stores for several jobs, metered at D1 as one invocation per tick. */
+function multiJobWorld() {
+  const meter = new QueryMeter();
+  const mainDb = new DatabaseSync(':memory:');
+  mainDb.exec(schemaSql());
+  const blobDb = new DatabaseSync(':memory:');
+  blobDb.exec(blobSchemaSql());
+  const sql = new D1Sql(new CountingD1(mainDb, meter));
+  const blobs = new SqlBlobs(new D1Sql(new CountingD1(blobDb, meter)));
+  const fake = new LibraryLastFm();
+  const analytics = new FakeAnalytics();
+  const env: SchedulerEnv = {
+    sql,
+    blobs,
+    lastfm: fake as any,
+    credentialSecret: SECRET,
+    analytics,
+  };
+  return {
+    meter,
+    env,
+    shared: {
+      sql, blobs, fake, analytics,
+    },
+    /** One cron invocation, measured. A throw is returned, not raised. */
+    async tick(nowSec: number, limit = INVOCATION_QUERY_LIMIT) {
+      meter.used = 0;
+      meter.limit = limit;
+      let error: string | null = null;
+      let report: TickReport | null = null;
+      try {
+        report = await runTick(env, nowSec);
+      } catch (e) {
+        error = e instanceof Error ? e.message : String(e);
+      }
+      const used = meter.used;
+      meter.limit = Infinity;
+      return { used, error, report };
+    },
+  };
+}
+
+type TickResult = { used: number; error: string | null; report: TickReport | null };
+
+/**
+ * Inside the invocation, with no throw and no error reported, and counted by
+ * the scheduler exactly as D1 saw it.
+ */
+function withinLimit(x: TickResult): boolean {
+  return x.error === null && x.used <= INVOCATION_QUERY_LIMIT
+    && x.report?.queries === x.used && x.report.errors.length === 0;
+}
+
+function worstTick(ticks: TickResult[]) {
+  return {
+    worst: Math.max(...ticks.map((x) => x.used)),
+    errors: ticks.flatMap((x) => (x.error ? [x.error] : (x.report?.errors ?? []))),
+    miscounted: ticks.filter((x) => x.report && x.report.queries !== x.used).length,
+  };
+}
+
 let failures = 0;
 function check(name: string, cond: boolean, detail?: unknown) {
   if (cond) {
@@ -248,7 +465,7 @@ function freshSql(): Sql {
 
 function trackLines(count: number, originalTimestampSec: number, pin?: {
   index: number; sec: number;
-}, nameLength = 0): Uint8Array {
+}, nameLength = 0, spacingSec = 0): Uint8Array {
   const lines: string[] = [];
   // Worst-case names, as test/jobsize.test.ts seeds them for the blob store.
   const pad = (s: string) => (nameLength > 0 ? s.padEnd(nameLength, 'x') : s);
@@ -258,7 +475,7 @@ function trackLines(count: number, originalTimestampSec: number, pin?: {
       artist: pad(`Artist ${i}`),
       track: pad(`Track ${i}`),
       album: nameLength > 0 ? pad(`Album ${i}`) : 'An Album',
-      originalTimestampSec: pinned ? pin.sec : originalTimestampSec,
+      originalTimestampSec: pinned ? pin.sec : originalTimestampSec + i * spacingSec,
       ...(pinned ? { reTagged: true } : {}),
     }));
   }
@@ -268,6 +485,7 @@ function trackLines(count: number, originalTimestampSec: number, pin?: {
 interface Harness {
   env: SchedulerEnv;
   sql: Sql;
+  blobs: BlobStore;
   fake: FakeLastFm;
   analytics: FakeAnalytics;
   jobId: string;
@@ -283,20 +501,27 @@ async function harness(options: {
   pin?: { index: number; sec: number };
   /** Pad artist, track and album to this many characters (0 keeps them short). */
   nameLength?: number;
+  /** Seconds between consecutive tracks' original dates (0: all the same). */
+  spacingSec?: number;
   job?: Partial<Record<string, unknown>>;
+  /** Seed into another harness's stores, so one tick sees several jobs. */
+  shared?: { sql: Sql; blobs: BlobStore; fake: FakeLastFm; analytics: FakeAnalytics };
+  /** Also the session key's suffix (`sk-<username>`), so a fake can tell users apart. */
+  username?: string;
 } = {}): Promise<Harness> {
   const total = options.total ?? 120;
-  const sql = freshSql();
-  const blobs = new MemoryBlobs();
-  const fake = new FakeLastFm(options.script ?? []);
-  const analytics = new FakeAnalytics();
+  const sql = options.shared?.sql ?? freshSql();
+  const blobs = options.shared?.blobs ?? new MemoryBlobs();
+  const fake = options.shared?.fake ?? new FakeLastFm(options.script ?? []);
+  const analytics = options.shared?.analytics ?? new FakeAnalytics();
   const jobId = randomId();
+  const username = options.username ?? 'listener';
 
-  const cred = await encryptCredential('sk-abc', SECRET, jobId);
+  const cred = await encryptCredential(options.username ? `sk-${username}` : 'sk-abc', SECRET, jobId);
   const columns: Record<string, unknown> = {
     id: jobId,
-    username: 'listener',
-    live_username: 'listener',
+    username,
+    live_username: username,
     state: 'active',
     algorithm_version: ALGORITHM_VERSION,
     total_tracks: total,
@@ -313,7 +538,9 @@ async function harness(options: {
     names.map((n) => columns[n]),
   );
 
-  const raw = trackLines(total, NOW - (options.originalDaysAgo ?? 400) * 86400, options.pin, options.nameLength);
+  const raw = trackLines(
+    total, NOW - (options.originalDaysAgo ?? 400) * 86400, options.pin, options.nameLength, options.spacingSec,
+  );
   const compressed = await gzip(raw);
   const buf = compressed.buffer.slice(
     compressed.byteOffset,
@@ -337,6 +564,7 @@ async function harness(options: {
   return {
     env,
     sql,
+    blobs,
     fake,
     analytics,
     jobId,
