@@ -470,7 +470,13 @@ async function main() {
     const label = username ? 'named' : 'anonymous';
     const sql = freshSql();
     const env = makeEnv(sql, new MemoryBlobs(), {
-      getSession: async () => ({ sessionKey: 'sk', username: 'Listener' }),
+      // Last.fm exchanges only tokens it issued.
+      getSession: async (token: string) => {
+        if (token === 'attacker-junk') {
+          throw new Error('Last.fm API error 4 (HTTP 200): Invalid authentication token supplied');
+        }
+        return { sessionKey: 'sk', username: 'Listener' };
+      },
     });
     // eslint-disable-next-line no-await-in-loop
     const pre: any = await (await handleRequest(env, req('/scrobblify/handoff/preflight', {
@@ -504,6 +510,63 @@ async function main() {
       (await handleRequest(env, req(`/scrobblify/handoff/${pre.handoffId}`, {
         token: fragment.get('session')!,
       }))).status === 200);
+  }
+
+  /*
+    #182: Last.fm redirected one handoff twice with different tokens. The
+    first made the job; its session went to a response nobody read. The
+    second, the one the browser saw, is a replay with no session, so nothing
+    could ever upload to that job, and it held the account until reaped.
+  */
+  console.log('\n-- a second approval of the same handoff withdraws the job it stranded (#182) --');
+  for (const username of ['Listener', undefined]) {
+    const label = username ? 'named' : 'anonymous';
+    const sql = freshSql();
+    const env = makeEnv(sql, new MemoryBlobs(), {
+      getSession: async (token: string) => ({ sessionKey: `sk-${token}`, username: 'Listener' }),
+    });
+    const IMPORT = `twice-approved-${label}-0123456789`;
+    const preflightFor = async () => (await handleRequest(env, req('/scrobblify/handoff/preflight', {
+      method: 'POST',
+      body: JSON.stringify({
+        username, payloadDigest: 'abc', trackCount: 40000, chunkCount: 40, declaredBytes: 1000, importId: IMPORT,
+      }),
+    }))).json() as Promise<any>;
+    const isLive = async () => ((await (await handleRequest(
+      env, req('/scrobblify/job/live?username=listener'),
+    )).json()) as any).live;
+    // eslint-disable-next-line no-await-in-loop
+    const pre = await preflightFor();
+    const state = new URL(new URL(pre.authoriseUrl).searchParams.get('cb')!).searchParams.get('state')!;
+    const callback = async (token: string) => new URL((await handleRequest(
+      env, req(`/scrobblify/auth/callback?state=${encodeURIComponent(state)}&token=${token}`),
+    )).headers.get('Location')!);
+
+    // eslint-disable-next-line no-await-in-loop
+    const unread = await callback('tok-a');
+    check(`the first approval succeeds (${label})`, unread.searchParams.get('handoff') === 'ok', unread.toString());
+    // eslint-disable-next-line no-await-in-loop
+    const seen = await callback('tok-b');
+    check(`the second answers replay (${label})`,
+      seen.searchParams.get('handoff') === 'failed' && seen.searchParams.get('reason') === 'replay', seen.toString());
+    check(`with no session (${label})`, seen.hash === '', seen.hash);
+    // eslint-disable-next-line no-await-in-loop
+    check(`the user no longer reads as live (${label})`, await isLive() === false);
+    // eslint-disable-next-line no-await-in-loop
+    const lookup: any = await (await handleRequest(env, req(`/scrobblify/import/${IMPORT}`))).json();
+    check(`the import is left out of the lookup (${label})`, lookup.known === false, lookup);
+
+    // The unread session, should anyone hold it, can't revive the job.
+    const session = new URLSearchParams(unread.hash.slice(1)).get('session')!;
+    // eslint-disable-next-line no-await-in-loop
+    const chunk = await handleRequest(env, req(`/scrobblify/handoff/${pre.handoffId}/chunk/0?count=1`, {
+      method: 'PUT', token: session, headers: { 'X-Chunk-Digest': 'd' }, body: new Uint8Array([1]),
+    }));
+    check(`an upload into it is refused (${label})`, chunk.status === 409, chunk.status);
+
+    // eslint-disable-next-line no-await-in-loop
+    const again = await preflightFor();
+    check(`the browser can hand the same queue over again (${label})`, again.ok === true, again);
   }
 
   console.log('\n-- abandoning a handoff nobody approved --');

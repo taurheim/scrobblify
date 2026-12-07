@@ -65,6 +65,9 @@ class NodeSql implements Sql {
 class FakeLastFm {
   public getSessionCalls = 0;
 
+  /** Tokens it exchanged for a key; a junk token is refused, as Last.fm does. */
+  public exchanged = 0;
+
   constructor(
     private username: string,
     private behaviour: 'ok' | 'throw' = 'ok',
@@ -72,12 +75,78 @@ class FakeLastFm {
 
   async getSession(token: string) {
     this.getSessionCalls += 1;
-    if (this.behaviour === 'throw') {
+    if (this.behaviour === 'throw' || token.includes('junk')) {
       throw new Error('Last.fm API error 4 (HTTP 200): Invalid token');
     }
+    this.exchanged += 1;
     return { sessionKey: `sk-for-${this.username}-${token}`, username: this.username };
   }
 }
+
+/**
+ * A Last.fm that knows which account approved which token, as the real one
+ * does: any other token fails to exchange. `hold` keeps a token's exchange
+ * waiting until the test releases it, to run two callbacks at once.
+ */
+class AccountsLastFm {
+  public calls: string[] = [];
+
+  private held = new Map<string, () => void>();
+
+  private released = new Set<string>();
+
+  private exchanged = new Set<string>();
+
+  constructor(private accounts: Record<string, string>, private hold: string[] = []) {}
+
+  async getSession(token: string) {
+    this.calls.push(token);
+    if (this.hold.includes(token) && !this.released.has(token)) {
+      await new Promise<void>((resolve) => { this.held.set(token, resolve); });
+    }
+    const username = this.accounts[token];
+    // Tokens are single-use: a second exchange fails, as on Last.fm.
+    if (!username || this.exchanged.has(token)) {
+      throw new Error('Last.fm API error 4 (HTTP 200): Invalid authentication token supplied');
+    }
+    this.exchanged.add(token);
+    return { sessionKey: `sk-for-${username}-${token}`, username };
+  }
+
+  /** Waits for a held exchange of `token` to start; false if it never does. */
+  async waitHeld(token: string, ms = 2000) {
+    const deadline = Date.now() + ms;
+    while (!this.held.has(token) && Date.now() < deadline) {
+      // eslint-disable-next-line no-await-in-loop
+      await tick(5);
+    }
+    return this.held.has(token);
+  }
+
+  /** Lets `token` through, now and from then on. */
+  release(token: string) {
+    this.released.add(token);
+    const resolve = this.held.get(token);
+    this.held.delete(token);
+    if (resolve) {
+      resolve();
+    }
+  }
+}
+
+/**
+ * A handoff row without `exchange_attempts`, which counts every token asked
+ * about (`MAX_OTHER_TOKEN_EXCHANGES`), so "changes nothing" can be checked.
+ */
+function withoutCounter(row: any) {
+  if (!row) {
+    return row;
+  }
+  const { exchange_attempts: ignored, ...rest } = row;
+  return rest;
+}
+
+const tick = (ms: number) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 let failures = 0;
 function check(name: string, cond: boolean, detail?: unknown) {
@@ -245,10 +314,10 @@ async function main() {
     db3, lastfm as any, { state: p3.state, token: 'attacker-junk' }, SIGNING_KEY, CRED_KEY, NOW + 5,
   );
   check('is refused as a replay', !stolen.ok && (stolen as any).reason === 'replay', stolen);
-  check('and does not call auth.getSession', lastfm.getSessionCalls === 1, lastfm.getSessionCalls);
+  check('and its token gets no key', lastfm.exchanged === 1, lastfm.exchanged);
   check('and changes nothing on the handoff',
-    JSON.stringify(await db3.first<any>('SELECT * FROM handoffs WHERE id = ?', [p3.handoffId]))
-      === JSON.stringify(handoffBefore));
+    JSON.stringify(withoutCounter(await db3.first<any>('SELECT * FROM handoffs WHERE id = ?', [p3.handoffId])))
+      === JSON.stringify(withoutCounter(handoffBefore)));
   check('or on the job',
     JSON.stringify(await db3.first<any>('SELECT * FROM jobs WHERE id = ?', [(cb as any).jobId]))
       === JSON.stringify(jobBefore));
@@ -306,7 +375,294 @@ async function main() {
         ? loser.ok && loser.alreadyDone && loser.jobId === winner.jobId
         : !loser.ok && (loser as any).reason === 'replay',
       loser);
-    check(`only the winner exchanged (${label})`, racingLastFm.getSessionCalls === 1);
+    check(`only the winner exchanged (${label})`, racingLastFm.exchanged === 1);
+  }
+
+  /*
+    Last.fm can redirect a single handoff twice with different tokens: the
+    approval given twice, two authorise pages approved. The first callback
+    makes the job; the second is the one the browser waits on, and its token
+    isn't the winner's, so it gets no session (#157). Nobody can upload to
+    that job, yet it holds the account until reaped, an hour later (#182). A
+    token Last.fm says belongs to the same account proves its caller is the
+    one who approved, so that callback withdraws the job, provided its upload
+    hasn't begun. Any other token changes nothing.
+  */
+  console.log('\n-- callback: a second approval with another token (#182) --');
+  const liveFor = async (db: Sql, name: string) => db.first<any>(
+    `SELECT 1 AS n FROM jobs WHERE live_username = ?
+      UNION ALL SELECT 1 AS n FROM handoffs WHERE live_username = ? LIMIT 1`,
+    [name, name],
+  );
+  const approvedOnce = async (username: string, accounts: Record<string, string>, hold: string[] = []) => {
+    const db = freshDb();
+    const p = await preflight(db, req(username, 100), SIGNING_KEY, CALLBACK, NOW) as any;
+    const lastfm = new AccountsLastFm(accounts, hold);
+    const callback = (token: string, at = NOW, exchangeSettleMs?: number) => handleCallback(
+      db, lastfm as any, { state: p.state, token }, SIGNING_KEY, CRED_KEY, at,
+      exchangeSettleMs === undefined ? undefined : { exchangeSettleMs },
+    );
+    const rows = async () => {
+      const handoff = await db.first<any>('SELECT * FROM handoffs WHERE id = ?', [p.handoffId]);
+      const job = handoff.job_id
+        ? await db.first<any>('SELECT * FROM jobs WHERE id = ?', [handoff.job_id])
+        : null;
+      return { handoff: withoutCounter(handoff), job };
+    };
+    return {
+      db, p, lastfm, callback, rows,
+    };
+  };
+
+  for (const [label, username] of [['named', 'alice'], ['anonymous', '']] as const) {
+    const h = await approvedOnce(username, { 'tok-a': 'Alice', 'tok-b': 'alice' });
+    const first = await h.callback('tok-a') as any;
+    check(`the first approval makes the job (${label})`, first.ok && !first.alreadyDone, first);
+    const second = await h.callback('tok-b', NOW + 8);
+    check(`the second is still refused as a replay (${label})`,
+      !second.ok && (second as any).reason === 'replay', second);
+    const { handoff, job } = await h.rows();
+    check(`the handoff is withdrawn (${label})`,
+      handoff.state === 'failed' && handoff.failure_reason === 'duplicate_approval'
+      && handoff.live_username === null, handoff);
+    check(`its job is cancelled (${label})`,
+      job.state === 'cancelled' && job.live_username === null && job.manifest_key === null, job);
+    check(`and its Last.fm key destroyed (${label})`,
+      job.session_key_ct === null && job.session_key_iv === null);
+    check(`the account is no longer live (${label})`, await liveFor(h.db, 'alice') === null);
+    const again = await preflight(h.db, req('alice', 100), SIGNING_KEY, CALLBACK, NOW + 10);
+    check(`and can hand over again at once (${label})`, again.ok, again);
+  }
+
+  for (const [label, token, accounts] of [
+    ['another account\'s token', 'tok-m', { 'tok-a': 'alice', 'tok-m': 'mallory' }],
+    ['a token Last.fm will not exchange', 'junk', { 'tok-a': 'alice' }],
+  ] as const) {
+    const h = await approvedOnce('alice', accounts);
+    await h.callback('tok-a');
+    const before = JSON.stringify(await h.rows());
+    const second = await h.callback(token, NOW + 8);
+    check(`${label} is refused as a replay`, !second.ok && (second as any).reason === 'replay', second);
+    check(`${label} changes nothing`, JSON.stringify(await h.rows()) === before);
+  }
+
+  {
+    /*
+      Anyone holding the state can replay it with any token, and each other
+      token now costs an auth.getSession, so a handoff asks Last.fm about a
+      bounded number of them.
+    */
+    const h = await approvedOnce('alice', { 'tok-a': 'alice', 'tok-b': 'alice' });
+    await h.callback('tok-a');
+    for (let i = 0; i < 5; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const junk = await h.callback(`junk-${i}`, NOW + 8);
+      check(`junk replay ${i + 1} is refused as a replay`, !junk.ok && (junk as any).reason === 'replay', junk);
+    }
+    check('only three other tokens are taken to Last.fm', h.lastfm.calls.length === 4, h.lastfm.calls);
+    const second = await h.callback('tok-b', NOW + 9);
+    check('a second approval past the bound is still a replay',
+      !second.ok && (second as any).reason === 'replay', second);
+    const { handoff, job } = await h.rows();
+    check('and, unasked, withdraws nothing (Home\'s stalled-upload line is the fallback)',
+      handoff.state === 'pending_upload' && job.state === 'pending', { handoff: handoff.state, job: job.state });
+    check('without calling Last.fm', h.lastfm.calls.length === 4, h.lastfm.calls);
+  }
+
+  {
+    // An upload has begun, so whoever got the session is using it.
+    const h = await approvedOnce('alice', { 'tok-a': 'alice', 'tok-b': 'alice' });
+    const first = await h.callback('tok-a') as any;
+    await addChunks(h.db, first.jobId, [[0, 50]]);
+    const before = JSON.stringify(await h.rows());
+    const second = await h.callback('tok-b', NOW + 8);
+    check('once the upload has begun, a second approval is a replay',
+      !second.ok && (second as any).reason === 'replay', second);
+    check('and leaves the upload alone', JSON.stringify(await h.rows()) === before);
+    await h.db.run(
+      `INSERT INTO chunks (job_id, chunk_index, r2_key, start_index, end_index, entry_count,
+                           digest, compressed_bytes, uncompressed_bytes, verified, created_at)
+       VALUES (?, 1, 'k1', 50, 100, 50, 'd', 10, 20, 1, ?)`,
+      [first.jobId, NOW],
+    );
+    const fin = await finalize(h.db, h.p.handoffId, 'manifest', 'digest', NOW + 9);
+    check('which still finalizes', fin.ok && !(fin as any).alreadyActive, fin);
+  }
+
+  {
+    const h = await approvedOnce('alice', { 'tok-a': 'alice', 'tok-b': 'alice' });
+    const first = await h.callback('tok-a') as any;
+    await addChunks(h.db, first.jobId, [[0, 50], [50, 100]]);
+    await finalize(h.db, h.p.handoffId, 'manifest', 'digest', NOW + 5);
+    const second = await h.callback('tok-b', NOW + 8);
+    const { handoff, job } = await h.rows();
+    check('after finalize, a second approval is a replay',
+      !second.ok && (second as any).reason === 'replay', second);
+    check('and the running job keeps its key',
+      handoff.state === 'active' && job.state === 'active' && job.session_key_ct !== null
+      && job.live_username === 'alice', { handoff: handoff.state, job: job.state });
+  }
+
+  /*
+    The races: the second approval reads a chunkless `pending_upload` handoff,
+    then waits on Last.fm. Whatever lands meanwhile wins.
+  */
+  for (const [label, land] of [
+    ['a chunk', async (db: Sql, jobId: string) => { await addChunks(db, jobId, [[0, 50]]); }],
+    ['a finalize', async (db: Sql, jobId: string, handoffId: string) => {
+      await addChunks(db, jobId, [[0, 50], [50, 100]]);
+      const fin = await finalize(db, handoffId, 'manifest', 'digest', NOW + 5);
+      check('(the racing finalize succeeds)', fin.ok, fin);
+    }],
+  ] as const) {
+    const h = await approvedOnce('alice', { 'tok-a': 'alice', 'tok-b': 'alice' }, ['tok-b']);
+    const first = await h.callback('tok-a') as any;
+    const second = h.callback('tok-b', NOW + 8);
+    check(`${label} landing mid-check: the second approval asks Last.fm`, await h.lastfm.waitHeld('tok-b'));
+    await land(h.db, first.jobId, h.p.handoffId);
+    const before = JSON.stringify(await h.rows());
+    h.lastfm.release('tok-b');
+    const answer = await second;
+    check(`${label} landing mid-check: the second approval is a replay`,
+      !answer.ok && (answer as any).reason === 'replay', answer);
+    check(`${label} landing mid-check: nothing is withdrawn`, JSON.stringify(await h.rows()) === before);
+  }
+
+  /*
+    Two callbacks at once: the second reads the handoff while the first is
+    still exchanging. It used to answer `bad_state` at once, stranding the job
+    the first then made just the same. It now waits for the exchange to settle.
+  */
+  {
+    const h = await approvedOnce('alice', { 'tok-a': 'alice', 'tok-b': 'alice' }, ['tok-a']);
+    const first = h.callback('tok-a');
+    await h.lastfm.waitHeld('tok-a');
+    const second = h.callback('tok-b', NOW + 1);
+    await tick(50);
+    h.lastfm.release('tok-a');
+    const [a, b] = await Promise.all([first, second]);
+    check('concurrent approvals: the first makes the job', a.ok && !(a as any).alreadyDone, a);
+    check('concurrent approvals: the second is a replay',
+      !b.ok && (b as any).reason === 'replay', b);
+    const { handoff, job } = await h.rows();
+    check('concurrent approvals: the job nobody can upload to is withdrawn',
+      handoff.state === 'failed' && job.state === 'cancelled' && job.session_key_ct === null,
+      { handoff: handoff.state, job: job.state });
+  }
+  {
+    const h = await approvedOnce('alice', { 'tok-a': 'alice' }, ['tok-a']);
+    const first = h.callback('tok-a');
+    await h.lastfm.waitHeld('tok-a');
+    const duplicate = h.callback('tok-a', NOW + 1);
+    await tick(50);
+    h.lastfm.release('tok-a');
+    const [a, b] = await Promise.all([first, duplicate]);
+    check('a concurrent duplicate of the same callback gets the winner outcome',
+      b.ok && (b as any).alreadyDone && (b as any).jobId === (a as any).jobId, b);
+    check('without exchanging the token twice',
+      h.lastfm.calls.filter((t) => t === 'tok-a').length === 1, h.lastfm.calls);
+  }
+
+  /*
+    The first exchange outlasts the second callback's wait (Last.fm slow, or
+    the first invocation hung or gone). The second used to answer `bad_state`
+    and leave the handoff `exchanging`, and the first then made the job all
+    the same: stranded exactly as before (#182). A second approval that can
+    prove itself now ends the exchange, and the first then stores nothing.
+  */
+  console.log('\n-- callback: a first exchange that outlasts the wait --');
+  const SHORT_SETTLE = 100;
+  const anyJobs = async (db: Sql) => db.all<any>('SELECT id, state, live_username, session_key_ct FROM jobs');
+  for (const [label, username] of [['named', 'alice'], ['anonymous', '']] as const) {
+    const h = await approvedOnce(username, { 'tok-a': 'alice', 'tok-b': 'Alice' }, ['tok-a']);
+    const first = h.callback('tok-a');
+    await h.lastfm.waitHeld('tok-a');
+    const second = await h.callback('tok-b', NOW + 8, SHORT_SETTLE);
+    check(`a second approval by the account answers replay (${label})`,
+      !second.ok && (second as any).reason === 'replay', second);
+    const { handoff } = await h.rows();
+    check(`and ends the stalled exchange (${label})`,
+      handoff.state === 'failed' && handoff.failure_reason === 'duplicate_approval'
+      && handoff.live_username === null && handoff.job_id === null, handoff);
+    check(`the account is not live meanwhile (${label})`, await liveFor(h.db, 'alice') === null);
+    h.lastfm.release('tok-a');
+    const a = await first;
+    check(`the first exchange then makes no job (${label})`,
+      !a.ok && (a as any).reason === 'superseded', a);
+    check(`so no key is stored anywhere (${label})`, (await anyJobs(h.db)).length === 0, await anyJobs(h.db));
+    check(`and the browser can hand over again (${label})`,
+      (await preflight(h.db, req('alice', 100), SIGNING_KEY, CALLBACK, NOW + 10)).ok);
+  }
+
+  for (const [label, token, accounts] of [
+    ['another account\'s token', 'tok-m', { 'tok-a': 'alice', 'tok-m': 'mallory' }],
+    ['a token Last.fm will not exchange', 'junk', { 'tok-a': 'alice' }],
+  ] as const) {
+    const h = await approvedOnce('alice', accounts, ['tok-a']);
+    const first = h.callback('tok-a');
+    await h.lastfm.waitHeld('tok-a');
+    const second = await h.callback(token, NOW + 8, SHORT_SETTLE);
+    check(`${label} during a long exchange is refused`,
+      !second.ok && (second as any).reason === 'bad_state', second);
+    check(`${label} leaves the exchange alone`, (await h.rows()).handoff.state === 'exchanging');
+    h.lastfm.release('tok-a');
+    const a = await first as any;
+    const { job } = await h.rows();
+    check(`${label}: the first exchange still makes its job`,
+      a.ok && job && job.state === 'pending' && job.session_key_ct !== null, a);
+  }
+
+  {
+    // A duplicate of the stalled callback itself holds the same token.
+    const h = await approvedOnce('alice', { 'tok-a': 'alice' }, ['tok-a']);
+    const first = h.callback('tok-a');
+    await h.lastfm.waitHeld('tok-a');
+    const duplicate = await h.callback('tok-a', NOW + 8, SHORT_SETTLE);
+    check('a duplicate of a stalled exchange gets no session',
+      !duplicate.ok && (duplicate as any).reason === 'exchange_failed', duplicate);
+    const { handoff } = await h.rows();
+    check('and ends it', handoff.state === 'failed' && handoff.failure_reason === 'exchange_stalled'
+      && handoff.live_username === null, handoff);
+    check('without exchanging the token again', h.lastfm.calls.length === 1, h.lastfm.calls);
+    h.lastfm.release('tok-a');
+    const a = await first;
+    check('the stalled exchange then stores nothing',
+      !a.ok && (await anyJobs(h.db)).length === 0, { a, jobs: await anyJobs(h.db) });
+  }
+
+  {
+    // The first exchange finishes while the second is asking Last.fm.
+    const h = await approvedOnce('alice', { 'tok-a': 'alice', 'tok-b': 'alice' }, ['tok-a', 'tok-b']);
+    const first = h.callback('tok-a');
+    await h.lastfm.waitHeld('tok-a');
+    const second = h.callback('tok-b', NOW + 8, SHORT_SETTLE);
+    check('(the second asks Last.fm after the wait)', await h.lastfm.waitHeld('tok-b'));
+    h.lastfm.release('tok-a');
+    const a = await first as any;
+    check('the first exchange makes its job', a.ok, a);
+    h.lastfm.release('tok-b');
+    const b = await second;
+    check('the second, finding the job, answers replay', !b.ok && (b as any).reason === 'replay', b);
+    const { handoff, job } = await h.rows();
+    check('and withdraws the job nobody uploaded to',
+      handoff.state === 'failed' && handoff.failure_reason === 'duplicate_approval'
+      && job.state === 'cancelled' && job.session_key_ct === null, { handoff: handoff.state, job: job.state });
+  }
+
+  {
+    // Not only a second approval: the reaper can end a handoff mid-exchange.
+    const h = await approvedOnce('alice', { 'tok-a': 'alice' }, ['tok-a']);
+    const first = h.callback('tok-a', NOW + 3590);
+    await h.lastfm.waitHeld('tok-a');
+    check('(the reaper ends the exchanging handoff)', await reapExpiredHandoffs(h.db, NOW + 3600) === 1);
+    h.lastfm.release('tok-a');
+    const a = await first;
+    const leftover = await h.db.all<any>(
+      'SELECT id FROM jobs WHERE live_username IS NOT NULL OR session_key_ct IS NOT NULL',
+    );
+    check('an exchange the reaper ended stores no job and no key',
+      !a.ok && leftover.length === 0, { a, leftover });
+    check('and leaves the account free', await liveFor(h.db, 'alice') === null);
   }
 
   console.log('\n-- callback: rejections --');
