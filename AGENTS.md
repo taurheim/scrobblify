@@ -1349,6 +1349,53 @@ authorises, at its callback:
   (`exchange_token_hash`, migration `006`), and a replay succeeds only with
   the same token; any other gets `?handoff=failed&reason=replay` and no
   session. Rows claimed before the migration have no hash and fail closed.
+- **A second approval withdraws the job it stranded** (#182). Last.fm can
+  redirect one handoff twice with different tokens (the approval given
+  twice, two authorise pages approved). The first callback makes the
+  `pending` job and its session goes to a response the browser dropped; the
+  second, the one the browser sees, is a `replay` with no session, so nothing
+  could ever upload to that job, and it held the account (`/job/live`, Home's
+  "Uploading your tracks…") until reaped an hour later. Now a replay with
+  another token asks Last.fm whose it is (`withdrawIfApprovedAgain`): only
+  when it names the handoff's own account, while the handoff is still
+  `pending_upload` and its job has **no chunk** (checked in the failing
+  statement itself, `failHandoff`'s `beforeUpload`), is the handoff failed
+  as `duplicate_approval` and its job cancelled. The answer is still
+  `replay`, and the browser's existing `handoff=failed` path (release the
+  freeze, forget the preflight) then finds nothing live and offers the
+  queue again. Junk or another account's token changes nothing; a chunk means
+  someone holds the session and is uploading, and a finalize needs every
+  chunk, so an uploading, finalizing or active job is never touched. The
+  cost: a session holder that hasn't sent its first chunk yet (a second tab,
+  or the browser whose navigation won when the dropped one arrives later)
+  has its upload refused and carries on locally. A callback that finds
+  another mid-exchange now waits for it (up to 20s, past `auth.getSession`'s
+  own 15s timeout) instead of answering `bad_state` at once, which stranded
+  the job the same way and turned a genuine duplicate into an error. If the
+  exchange outlasts even that (hung, or its invocation gone), a callback that
+  proves it approved the same handoff takes it over (`takeOverStalledExchange`):
+  the same token, or another Last.fm exchanges for the handoff's account (or
+  any account while an anonymous handoff hasn't adopted one) fails it as
+  `exchange_stalled` / `duplicate_approval`, and answers `exchange_failed` /
+  `replay`. That is safe because the creation batch claims the handoff
+  (`exchanging` → `pending_upload`) before inserting the job, in one
+  transaction: an exchange whose handoff was ended meanwhile stores no job
+  and no key and answers `superseded` (or `expired` when the reaper ended it,
+  #191, which used to leave a `pending` job holding the account and key for
+  good). Junk or another account's token leaves a stalled exchange alone and
+  answers `bad_state`. A replay used to cost no Last.fm call; now each
+  token other than the winner's costs an `auth.getSession`, so a handoff
+  asks about at most three of them (`MAX_OTHER_TOKEN_EXCHANGES`, counted in
+  `exchange_attempts`) and refuses the rest unasked. Whoever holds the state
+  can use those three up with junk first, which only costs the withdrawal.
+  `auth.getSession` is an auth call, not a read, so Last.fm's error 33
+  (reads refused without Pro) doesn't reach it; any error there just means
+  "not proven" and changes nothing. If neither helps (Last.fm wouldn't
+  exchange the token), Home's `pending` row turns into "This upload didn't
+  finish. Cancel it to start again." once the job is 5 minutes old.
+  `background_handoff_failed` `reason: replay` doesn't say which happened;
+  `home_returning_shown` `job_state: pending` right after it means nothing
+  was withdrawn.
 
 The mock worker adopts `testuser` (`MOCK_USER`, or its `username` option) for
 an anonymous preflight or sign-in and names it in the shim URL (`user=`, which
@@ -1588,7 +1635,7 @@ every state that has them (marked "+ manage"):
 
 | Job | Line | Main action |
 | --- | --- | --- |
-| `pending` | "Uploading your tracks…" (approved, the browser's upload not finished; nothing sends yet) | Cancel only |
+| `pending` | "Uploading your tracks…" (approved, the browser's upload not finished; nothing sends yet), or "This upload didn't finish. Cancel it to start again." once the job is 5 minutes old (#182) | Cancel only |
 | `active` | "This will finish around {date}" (`estimatedCompletionSec`), then "Scrobbling remotely, it's safe to close this tab." | Pause, + manage |
 | `active`, reason `DAY_FULL_REASON` | "Can't upload any more due to last.fm rules. Will continue at {time}" (`nextRunAt`, else `waitingUntil`; the day is named past local midnight), same second line | Pause, + manage |
 | `paused` | "Paused" | Resume, + manage |
