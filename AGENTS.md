@@ -824,6 +824,18 @@ the source of truth:
   re-checks them instead of re-sending. If the library can't be read (network,
   private profile) they stay pending, the run carries on, and the Complete step
   reports them as "sent, couldn't confirm" rather than counting them.
+- **Handed over.** A handoff uploads the pending plays too (#197), first
+  (after the head's own pin, if any), as pinned retries (`reTagged` with the second they were
+  sent with; `unconfirmedUploads` in `BackgroundHandoff.ts`), real-dated ones
+  included. The worker doesn't verify them, it repeats the identical tuple
+  outside the day budget: a no-op if the original landed, a second chance if
+  Last.fm dropped it, and a refusal is reported as a failure, never re-timed.
+  A play sent more than 13 days before the handoff, or on a second another
+  pin already holds, is left out, as every pending play was before. A
+  take-back before the worker sent them returns several pins, and
+  `stateFromExport` gives each its own second as a dated play
+  (`reTagged: false`) at the front. It used to keep none of them and hand
+  them back as ordinary re-tags, which take fresh seconds.
 - **Signed reads.** Every `user.getrecenttracks` (budget, verify, the upload
   duplicate check and a background take-back's repeat check) goes through
   `LastFm.readRecentTracks`, which signs it with the session key (`sk` +
@@ -907,8 +919,9 @@ hours in, with nothing sent. **Jobs that parked that day (about 3, on
 Try again on Home's status page.** Estimates (`describeJob`, `ServerChoice`)
 use `importBudget(0)`, 700 a day. What it still lacks is the read-back:
 `scrobbled_count` counts accepted replies, so the user's own scrobbler landing
-between the count and the send can still tip a day over, and pending browser
-plays handed over in a handoff are never verified. **Jobs before 2026-11-15
+between the count and the send can still tip a day over, and the repeats of
+pending browser plays handed over in a handoff (see "Handed over" above) are
+counted when accepted, not read back (#190). **Jobs before 2026-11-15
 paced to 2,700 a day: everything past ~750 on a day was lost and counted as
 scrobbled.**
 
