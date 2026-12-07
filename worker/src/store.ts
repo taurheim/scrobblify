@@ -306,6 +306,33 @@ export async function selectDrainableJobs(
 }
 
 /**
+ * One job, if a take-back may drain it now: the same conditions as
+ * `selectDrainableJobs` with `includeDormant`, asked about that job alone.
+ *
+ * Picking it out of the drainable jobs a sweep would take, the eight least
+ * recently updated, refused it whenever eight others were waiting (#212), and
+ * dormant ones, which the sweep never takes, collect there for 30 days.
+ */
+export async function selectDrainableJob(
+  sql: Sql,
+  jobId: string,
+  nowSec: number,
+  staleBefore: number,
+): Promise<JobRow | null> {
+  return sql.first<JobRow>(
+    `SELECT j.* FROM jobs j
+      WHERE j.id = ?
+        AND j.state IN ${DRAINABLE_STATES_SQL}
+        AND j.locked_until < ?
+        AND EXISTS (
+          SELECT 1 FROM batches b
+           WHERE b.job_id = j.id AND b.state = 'sending' AND b.sent_at <= ?
+        )`,
+    [jobId, nowSec, staleBefore],
+  );
+}
+
+/**
  * Runs an UPDATE against `jobs` conditioned on the lease still being current.
  *
  * Every write a tick makes must go through here (or carry the same
@@ -628,20 +655,26 @@ export async function unresolvedSeconds(
 }
 
 /**
- * How many plays this job has put on the UTC day starting at `daySec`, from
- * its own batch rows: the distinct seconds it spent there. Distinct, because a
- * retry repeats its second. Entries Last.fm refused still count, which only
- * makes the budget smaller. Only rows sent since that day began can hold one:
- * no send is stamped later than it went out.
+ * How many plays this job has put on each UTC day from `sinceDaySec` on, from
+ * its own batch rows: the distinct seconds it spent there, keyed by the day's
+ * start. Distinct, because a retry repeats its second. Entries Last.fm refused
+ * still count, which only makes the budget smaller. Only rows sent since a day
+ * began can hold one of its seconds: no send is stamped later than it went
+ * out. A day with nothing sent is absent.
  *
- * For when Last.fm refuses to say how many the day holds (error 33).
+ * For when Last.fm refuses to say how many a day holds (error 33). One query
+ * for every day a batch touches, so a batch of real dates spread over two
+ * weeks costs the tick's query budget one read rather than one per day (#211).
  */
-export async function sentOnDay(sql: Sql, jobId: string, daySec: number): Promise<number> {
+export async function sentPerDay(
+  sql: Sql,
+  jobId: string,
+  sinceDaySec: number,
+): Promise<Map<number, number>> {
   const rows = await sql.all<{ assigned_timestamps: string }>(
     'SELECT assigned_timestamps FROM batches WHERE job_id = ? AND sent_at >= ?',
-    [jobId, daySec],
+    [jobId, sinceDaySec],
   );
-  const endSec = daySec + 86400;
   const seconds = new Set<number>();
   rows.forEach((row) => {
     let parsed: any;
@@ -653,12 +686,17 @@ export async function sentOnDay(sql: Sql, jobId: string, daySec: number): Promis
     if (!Array.isArray(parsed)) { return; }
     parsed.forEach((v) => {
       const sec = v && Number(v.timestampSec);
-      if (Number.isFinite(sec) && sec >= daySec && sec < endSec) {
+      if (Number.isFinite(sec) && sec >= sinceDaySec) {
         seconds.add(sec);
       }
     });
   });
-  return seconds.size;
+  const perDay = new Map<number, number>();
+  seconds.forEach((sec) => {
+    const day = sec - (sec % 86400);
+    perDay.set(day, (perDay.get(day) ?? 0) + 1);
+  });
+  return perDay;
 }
 
 export interface Control {

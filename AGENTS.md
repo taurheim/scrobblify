@@ -912,6 +912,40 @@ plays handed over in a handoff are never verified. **Jobs before 2026-11-15
 paced to 2,700 a day: everything past ~750 on a day was lost and counted as
 scrobbled.**
 
+**A cron tick stays within D1's 50 queries per invocation** (#211). Workers
+Free allows 50, the main and blob databases together, and the tick used to
+take eight due jobs whatever they cost (about 30 queries each for four
+batches) after an unbounded handoff reaper (one select plus two queries per
+expired handoff), so a busy tick died part-way, possibly after a send whose
+outcome it couldn't record. `runTick` now counts every query
+(`TICK_QUERY_BUDGET`, 48) and the reaper is part of it: at most
+`MAX_REAPS_BEFORE_JOBS` (5) expired handoffs before the jobs, more after them
+if queries are left, the rest oldest first on later ticks. Work starts only if
+its worst case fits (the per-phase costs in `scheduler.ts`, with room held
+back for exits and one drain), and a job that doesn't fit is released without
+touching `last_run_at`, so it is first next tick. **Two jobs of four batches
+don't fit one tick, so busy jobs take turns** (still ~80 jobs' worth of 700 a
+day, above the 50-slot cap). The `tick` log line carries `queries`, `deferred`
+and `reaped`; an `errors` entry "query budget exceeded" means a cost constant
+is too low. While Last.fm refuses reads (error 33), a run reads its own sends
+for every day a batch touches in one query (`sentPerDay`), not one per day.
+`test/scheduler.test.ts` runs the worst cases through a D1 adapter that
+throws past 50.
+
+**Reconciliation never re-times a play it found** (#195). After a lost
+response, the cursor only passes the leading run of entries the read
+confirmed; everything after the first unconfirmed one is sent again. Entries
+found there used to be recorded `accepted`, which drops their second from the
+batch row (#159), so the resend gave them a fresh second beside the play
+already stored: a duplicate. `commitBatch` now records any entry past the
+cursor as `unknown`, so it keeps its second and names and `unresolvedSeconds`
+repeats it, which Last.fm drops as a repeat. A read cut short (three full
+pages, or ending inside a second) leaves entries unconfirmed the same way, and
+its `reconciled` audit row says `truncated: true`. A take-back's on-demand
+drain (`drainJobOnDemand`) checks its own job directly (#212); it used to be
+refused unless the job was among the eight least recently updated drainable
+ones, where dormant jobs, which the sweep never drains, collect.
+
 ## Import robustness
 
 A Spotify export is split across many `Streaming_History_Audio_*.json` files and
@@ -1703,6 +1737,14 @@ job sends the page back to Home. Success cancels the job, so it is never
 shown again: the page stays, with the tracks restored, "Your remaining tracks
 are back in this browser. Choose "Resume" to carry on here." and Resume
 (`background_job_reclaimed`, `job_id`, `uncertain`).
+
+Plays the worker sent but never had answered come back as repeats, and the
+take-back looks each one up on Last.fm (`resolveExportedRepeats`): a matching
+play credits it, an empty second hands it back to be re-dated, anything else
+keeps it pinned to its second. **One library play credits one repeat** (#196):
+a match is used up, so two exported entries with the same artist, track and
+second (a real date repeated across batches) can't both be credited for one
+stored play; the second stays pinned, which Last.fm drops if it is a repeat.
 
 **The take-back's tab ignores its own ownership release** (#148). Releasing
 the queue-owner record posts on a `BroadcastChannel`, which also reaches the
