@@ -122,6 +122,49 @@ export function orderForDeadline(tracks: UploadTrack[], nowSec: number): UploadT
 }
 
 /**
+ * Plays Last.fm accepted from this browser but nobody has yet read back
+ * (`pendingVerification`), as pins on the exact second they were sent with.
+ *
+ * They sit inside `completedIndices`, so `uploadListFromState`'s
+ * remaining-track filter leaves them out, and the queue is cleared once the
+ * worker has it: without this a play Last.fm silently dropped was lost without
+ * a trace (#197).
+ *
+ * The worker can't read the library either (and nobody can while Last.fm
+ * refuses reads, error 33), so it doesn't verify them. It repeats them:
+ * `reTagged` with a non-zero second is a pinned retry (`isPinnedRetry`), sent
+ * under that second only, outside the day budget. The identical tuple is a
+ * no-op if the original landed and a second chance if it was dropped; a fresh
+ * second could only ever duplicate it. Real-dated plays are pinned too, since
+ * otherwise a worker that reaches one after its date has left the window would
+ * re-date it.
+ *
+ * Sent first, oldest second first: a pin is only worth sending while Last.fm
+ * still accepts its second. Left out:
+ *  - a second already older than `WINDOW_SECONDS` (judged against `nowSec`, the
+ *    pinned order epoch, so both derivations agree), which Last.fm would refuse
+ *    by the time the worker sends it, reporting a play that was most likely
+ *    stored as rejected;
+ *  - a second another pin already holds (`taken`): the worker gives each
+ *    second in a batch to one entry and re-dates the rest, and a re-dated copy
+ *    of a play that did land is a duplicate.
+ * Leaving one out is how every pending play was handled before.
+ */
+function unconfirmedUploads(state: ScrobbleState, nowSec: number, taken: number[]): UploadTrack[] {
+  const held = new Set(taken);
+  return StateManager.deserializePending(state.pendingVerification)
+    .map((p) => ({ p, sec: Math.floor(p.timestampSec) }))
+    .filter(({ sec }) => sec > 0 && sec >= nowSec - WINDOW_SECONDS)
+    .sort((a, b) => a.sec - b.sec)
+    .filter(({ sec }) => {
+      if (held.has(sec)) { return false; }
+      held.add(sec);
+      return true;
+    })
+    .map(({ p, sec }) => ({ ...toUploadTrack(p.scrobble), originalTimestampSec: sec, reTagged: true }));
+}
+
+/**
  * The exact list that will be uploaded, derived from a saved state.
  *
  * This must be a pure function of `ScrobbleState`, because the digest is
@@ -158,6 +201,7 @@ export function uploadListFromState(state: ScrobbleState, nowSec: number): Uploa
   */
   const pending = state.pendingReTagTimestampSec || 0;
   const pinned = pending > 0 && uploads.length > 0 && remaining[0].reTagged;
+  const unconfirmed = unconfirmedUploads(state, nowSec, pinned ? [pending] : []);
   if (pinned) {
     uploads[0] = { ...uploads[0], originalTimestampSec: pending };
     /*
@@ -171,9 +215,9 @@ export function uploadListFromState(state: ScrobbleState, nowSec: number): Uploa
       which on a large job is days — long enough for the second to age out and
       the retry to become a phantom instead of a no-op.
     */
-    return [uploads[0], ...orderForDeadline(uploads.slice(1), nowSec)];
+    return [uploads[0], ...unconfirmed, ...orderForDeadline(uploads.slice(1), nowSec)];
   }
-  return orderForDeadline(uploads, nowSec);
+  return [...unconfirmed, ...orderForDeadline(uploads, nowSec)];
 }
 
 /**
@@ -814,17 +858,28 @@ export function stateFromExport(
   });
   let pendingReTagTimestampSec = 0;
   /*
-    Exactly one, or none at all.
-
-    Only the head track is ever pinned and it must be resolved before another
-    second is allocated, so a second marker means the invariant this reads has
-    already broken somewhere upstream. Guessing which of them the pin belongs
-    to would apply a deduplicating second to the wrong track — turning the one
-    thing that prevents a duplicate into the thing that causes one — so the
-    ambiguous case keeps none and lets the allocator issue fresh seconds.
+    Exactly one pin becomes the head's pending second. Several (a handoff
+    carries every play this browser sent but never confirmed, #197) can't
+    share that one slot, and guessing which track it belongs to would apply a
+    deduplicating second to the wrong one. Nor may they go back to being
+    ordinary re-tags, which take fresh seconds: that is a duplicate of every
+    one that landed. So each keeps its own second as a dated play
+    (`reTagged: false`), the way an unresolved worker repeat comes back
+    (`resolveExportedRepeats`), at the front because a pin is only worth
+    sending while Last.fm still accepts its second. The send loop then repeats
+    the identical tuple, or, on a full day or out of the window, reports it as
+    failed. Never a new second.
   */
   if (pinnedIdxs.length > 1) {
     trackEvent('background_export_multiple_pins', { count: pinnedIdxs.length });
+    const pinnedSet = new Set(pinnedIdxs);
+    const pins = pinnedIdxs.map((idx) => ({
+      ...serialized[idx],
+      timestamp: Math.floor(tracks[idx].timestamp / 1000) * 1000,
+      reTagged: false,
+    }));
+    const rest = serialized.filter((_: unknown, idx: number) => !pinnedSet.has(idx));
+    serialized.splice(0, serialized.length, ...pins, ...rest);
   } else if (pinnedIdxs.length === 1) {
     const pinnedIdx = pinnedIdxs[0];
     const pinSec = Math.floor(tracks[pinnedIdx].timestamp / 1000);
