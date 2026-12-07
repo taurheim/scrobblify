@@ -2,6 +2,7 @@ import {
   test, expect, Page, Route,
 } from '@playwright/test';
 import path from 'path';
+import fs from 'fs';
 import JSZip from 'jszip';
 import {
   interceptLastFm, mockLastFmAuth, routeLastFmSignIn, MOCK_SESSION_KEY,
@@ -316,27 +317,27 @@ test.describe('Importing a progress file', () => {
   });
 });
 
-test.describe('Signing in while the page mounts', () => {
-  // Writes saved progress straight into IndexedDB, as `StateManager.saveState` would.
-  async function seedSavedState(page: Page, state: Record<string, unknown>) {
-    await page.evaluate((saved) => new Promise<void>((resolve, reject) => {
-      const request = indexedDB.open('scrobblify', 1);
-      request.onupgradeneeded = () => {
-        if (!request.result.objectStoreNames.contains('scrobbleState')) {
-          request.result.createObjectStore('scrobbleState');
-        }
-      };
-      request.onsuccess = () => {
-        const db = request.result;
-        const tx = db.transaction('scrobbleState', 'readwrite');
-        tx.objectStore('scrobbleState').put(saved, 'current');
-        tx.oncomplete = () => { db.close(); resolve(); };
-        tx.onerror = () => { db.close(); reject(tx.error); };
-      };
-      request.onerror = () => reject(request.error);
-    }), state);
-  }
+// Writes saved progress straight into IndexedDB, as `StateManager.saveState` would.
+async function seedSavedState(page: Page, state: Record<string, unknown>) {
+  await page.evaluate((saved) => new Promise<void>((resolve, reject) => {
+    const request = indexedDB.open('scrobblify', 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains('scrobbleState')) {
+        request.result.createObjectStore('scrobbleState');
+      }
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction('scrobbleState', 'readwrite');
+      tx.objectStore('scrobbleState').put(saved, 'current');
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+    };
+    request.onerror = () => reject(request.error);
+  }), state);
+}
 
+test.describe('Signing in while the page mounts', () => {
   /*
     A stored session makes the sign-in handler emit before this page's own
     `mounted` has finished, and its authority check used to run alongside the
@@ -1001,6 +1002,8 @@ test.describe('Home as the status page', () => {
     seed?: Record<string, string>;
     /** Routes that override the mock's answers, installed before Home loads. */
     routes?: (page: Page, mock: MockWorker) => Promise<void>;
+    /** Runs on the app's origin before the reload that opens Home. */
+    beforeReload?: (page: Page) => Promise<void>;
   };
 
   /*
@@ -1009,6 +1012,7 @@ test.describe('Home as the status page', () => {
   */
   async function openStatus(page: Page, baseURL: string | undefined, {
     job = {}, session = true, record = null, username = 'testuser', worker = {}, clock = false, seed = {}, routes,
+    beforeReload,
   }: StatusOptions = {}): Promise<MockWorker> {
     if (clock) {
       await page.clock.install();
@@ -1058,6 +1062,9 @@ test.describe('Home as the status page', () => {
     await page.evaluate((values) => {
       Object.entries(values).forEach(([key, value]) => localStorage.setItem(key, value));
     }, entries);
+    if (beforeReload) {
+      await beforeReload(page);
+    }
     await page.reload();
     return mock;
   }
@@ -1606,6 +1613,130 @@ test.describe('Home as the status page', () => {
     await card.locator(`.status-action:has-text("${MOVE_BACK}")`).click();
     await expectMovedBack(page, mock);
     expect(exports).toBe(2);
+  });
+
+  /*
+    #217: "Scrobble the rest locally" replaced this browser's saved progress
+    for another import without asking. It asks first now, and the take-back
+    itself only replaces exactly what the user agreed to.
+  */
+  const CONFLICT = '.v-dialog .takeback-conflict';
+  const CONFLICT_TEXT = 'This browser has saved progress for another import: 2 of 5 scrobbled. Bringing these tracks here replaces it.';
+  const SAVED_IMPORT = {
+    userName: 'testuser',
+    totalTracks: 5,
+    completedIndices: [0, 1],
+    failedIndices: [],
+    tracks: [1, 2, 3, 4, 5].map((n) => ({
+      track: `Track ${n}`, artist: `Artist ${n}`, album: `Album ${n}`, timestamp: Date.UTC(2024, 0, n),
+    })),
+    originalTotalTracks: 5,
+    originalSucceededCount: 2,
+    importId: 'c1c2c3c4c5c6c7c8c9c0d1d2d3d4d5d6',
+    savedAt: new Date().toISOString(),
+  };
+
+  /** Every POST to the worker. */
+  function watchWorkerPosts(page: Page): string[] {
+    const posts: string[] = [];
+    page.on('request', (request) => {
+      const url = new URL(request.url());
+      if (url.origin === 'http://background.invalid' && request.method() === 'POST') {
+        posts.push(url.pathname);
+      }
+    });
+    return posts;
+  }
+
+  /** The saved import in the app's IndexedDB store. */
+  function savedImport(page: Page): Promise<any> {
+    return page.evaluate(() => new Promise<unknown>((resolve) => {
+      const request = indexedDB.open('scrobblify', 1);
+      request.onsuccess = () => {
+        const get = request.result.transaction('scrobbleState').objectStore('scrobbleState').get('current');
+        get.onsuccess = () => { request.result.close(); resolve(get.result ?? null); };
+      };
+    }));
+  }
+
+  async function openWithSavedImport(page: Page, baseURL: string | undefined): Promise<MockWorker> {
+    return openStatus(page, baseURL, {
+      seed: SIGNED_IN,
+      job: { state: 'paused' },
+      beforeReload: (p) => seedSavedState(p, SAVED_IMPORT),
+    });
+  }
+
+  test('"Scrobble the rest locally" asks before replacing another import saved here, and "Keep it" changes nothing (#217)', async ({ page, baseURL }) => {
+    const events = captureEvents(page);
+    const posts = watchWorkerPosts(page);
+    const mock = await openWithSavedImport(page, baseURL);
+    await page.locator(`${CARD} .status-action:has-text("${MOVE_BACK}")`).click({ timeout: 15000 });
+    const dialog = page.locator(CONFLICT);
+    await expect(dialog).toContainText(CONFLICT_TEXT, { timeout: 15000 });
+    await dialog.locator('button:has-text("Keep it")').click();
+    await expect(dialog).toBeHidden();
+    await page.waitForTimeout(500);
+    await expect(page).toHaveURL(/\/#\/$/);
+    expect(posts).toEqual([]);
+    expect(mock.world.job!.state).toBe('paused');
+    expect(await savedImport(page)).toEqual(SAVED_IMPORT);
+    expect(events.find((e) => e.name === 'takeback_conflict_choice')?.props).toMatchObject({ choice: 'keep' });
+  });
+
+  test('"Replace it" brings the tracks back in place of the other import (#217)', async ({ page, baseURL }) => {
+    const mock = await openWithSavedImport(page, baseURL);
+    await page.locator(`${CARD} .status-action:has-text("${MOVE_BACK}")`).click({ timeout: 15000 });
+    await page.locator(CONFLICT).locator('button:has-text("Replace it")').click({ timeout: 15000 });
+    await expectMovedBack(page, mock);
+    expect((await savedImport(page)).importId).not.toBe(SAVED_IMPORT.importId);
+  });
+
+  test('"Download it, then replace" saves the other import\'s progress file first (#217)', async ({ page, baseURL }) => {
+    const mock = await openWithSavedImport(page, baseURL);
+    await page.locator(`${CARD} .status-action:has-text("${MOVE_BACK}")`).click({ timeout: 15000 });
+    const download = page.waitForEvent('download');
+    await page.locator(CONFLICT).locator('button:has-text("Download it, then replace")').click({ timeout: 15000 });
+    const file = await download;
+    const saved = JSON.parse(fs.readFileSync(await file.path() as string, 'utf8'));
+    expect(saved.importId).toBe(SAVED_IMPORT.importId);
+    await expectMovedBack(page, mock);
+  });
+
+  test('a take-back nobody agreed to replace saved progress for leaves it, and nothing is exported (#217)', async ({ page, baseURL }) => {
+    const posts = watchWorkerPosts(page);
+    const mock = await openWithSavedImport(page, baseURL);
+    // An intent from an older page, or another tab: no consent to replace anything.
+    await page.evaluate(() => sessionStorage.setItem('scrobblify.signInIntent', JSON.stringify({
+      kind: 'takeBack', jobId: 'j-status', inApp: true, createdAt: Date.now(),
+    })));
+    await page.goto('/#/scrobble');
+    const error = page.locator('.v-dialog:has-text("Something went wrong")');
+    await expect(error).toContainText('This browser has saved progress for another import.', { timeout: 20000 });
+    expect(posts).toEqual([]);
+    expect(mock.world.job!.state).toBe('paused');
+    expect(await savedImport(page)).toEqual(SAVED_IMPORT);
+  });
+
+  test('a take-back agreed before another save lands leaves that save alone (#217)', async ({ page, baseURL }) => {
+    const mock = await openWithSavedImport(page, baseURL);
+    await page.locator(`${CARD} .status-action:has-text("${MOVE_BACK}")`).click({ timeout: 15000 });
+    // Another tab carries on with that import while the tracks are coming back.
+    const later = {
+      ...SAVED_IMPORT,
+      completedIndices: [0, 1, 2],
+      originalSucceededCount: 3,
+      savedAt: new Date(Date.now() + 1000).toISOString(),
+    };
+    await page.route('http://background.invalid/scrobblify/job/*/export', async (route: Route) => {
+      await seedSavedState(page, later);
+      await route.fallback();
+    });
+    await page.locator(CONFLICT).locator('button:has-text("Replace it")').click({ timeout: 15000 });
+    const error = page.locator('.v-dialog:has-text("Something went wrong")');
+    await expect(error).toContainText('changed while your tracks were coming back, so nothing was replaced', { timeout: 20000 });
+    expect(await savedImport(page)).toEqual(later);
+    expect(mock.world.job!.state).not.toBe('cancelled');
   });
 
   test('"Scrobble the rest locally" while signed out explains the second Last.fm approval first', async ({ page, baseURL }) => {

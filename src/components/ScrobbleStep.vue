@@ -64,7 +64,11 @@
         density="compact"
         class="mb-4 text-left save-failed"
       >
-        Scrobblify couldn't save your progress in this browser. If you close this page,
+        Scrobblify couldn't save your progress in this browser.
+        <template v-if="saveConflict">
+          Another tab saved progress for a different import here, and it was left as it is.
+        </template>
+        If you close this page,
         plays sent since the last save will be sent again. Press "Pause &amp; Save", then
         "Download progress file", to keep it.
       </v-alert>
@@ -122,7 +126,11 @@
           density="compact"
           class="mb-2 text-left save-failed"
         >
-          Scrobblify couldn't save your progress in this browser. Press
+          Scrobblify couldn't save your progress in this browser.
+          <template v-if="saveConflict">
+            Another tab saved progress for a different import here, and it was left as it is.
+          </template>
+          Press
           "Save Progress &amp; Leave" to download it as a file before you close this page.
         </v-alert>
         <div class="mb-3 overall-progress">
@@ -236,6 +244,7 @@ import {
 import { canCompress } from '@/services/BackgroundScrobbling';
 import * as background from '@/services/BackgroundScrobbling';
 import StateManager from '@/services/StateManager';
+import SavedSlotTakenError from '@/services/SavedSlotTakenError';
 import { formatDuration } from '@/services/ScrobbleEstimate';
 
 /**
@@ -547,6 +556,8 @@ export default defineComponent({
       autoSaved: false,
       // The latest save was attempted and did not land.
       saveFailed: false,
+      // The failed save was refused over another import's progress (#218).
+      saveConflict: false,
       // Why a storage write the run depended on failed, for telemetry.
       storageFailure: '',
       tracksSinceCheckpoint: 0,
@@ -2551,12 +2562,13 @@ export default defineComponent({
           this.autoSaved = true;
           this.saveFailed = false;
           this.checkpointSeq += 1;
-        } catch {
+        } catch (e) {
           // The parent reports it. Swallowed here so a failed save cannot
           // leave the loop holding its lock — but not hidden: an earlier save
           // no longer covers this progress, so the panel must stop saying so.
           this.autoSaved = false;
           this.saveFailed = true;
+          this.saveConflict = e instanceof SavedSlotTakenError;
         }
         return;
       }
@@ -2661,9 +2673,12 @@ export default defineComponent({
       const seq = this.checkpointSeq;
       this.persistCheckpoint(snapshot).then(() => {
         if (seq === this.checkpointSeq) { this.saveFailed = false; }
-      }, () => {
+      }, (e: unknown) => {
         // The parent reports it.
-        if (seq === this.checkpointSeq) { this.saveFailed = true; }
+        if (seq === this.checkpointSeq) {
+          this.saveFailed = true;
+          this.saveConflict = e instanceof SavedSlotTakenError;
+        }
       });
     },
 
