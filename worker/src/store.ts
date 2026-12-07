@@ -7,6 +7,7 @@
  * a thin wrapper over `pg` or `better-sqlite3`. Nothing outside this file may
  * import a D1 type.
  */
+import { MAX_JOB_COMPRESSED_BYTES } from './chunks';
 
 export interface SqlResult {
   /**
@@ -768,6 +769,99 @@ export async function countCommittedSlots(sql: Sql): Promise<number> {
 }
 
 /**
+ * Compressed bytes the blob database may be committed to (#198).
+ *
+ * Slots don't bound storage on their own: a `dormant` job frees its slot but
+ * keeps its upload until it expires, so a take-back stays possible for the
+ * 30 days promised. Admission is therefore also held to this: 50 full jobs
+ * (`MAX_JOB_COMPRESSED_BYTES`) against the blob database's 500 MB, with room
+ * left for the blob rows' own overhead.
+ */
+export const BLOB_STORAGE_BUDGET_BYTES = 400_000_000;
+
+/**
+ * Bytes the blob database holds or has promised, as one SQL expression so a
+ * write can be conditioned on it in the statement that takes the storage.
+ *
+ * Every chunk row counts, whatever its job's state, until the sweep deletes
+ * it: dormant jobs' uploads included. A handoff that may still upload (only
+ * `pending_upload` can, and the two states before it lead there) holds a whole
+ * job's cap, less what its job has already uploaded, which the first sum
+ * counts. The cap rather than what the browser declares, because the cap is
+ * what `uploadChunk` actually holds an upload to.
+ */
+const COMMITTED_STORAGE_SQL = `(
+  COALESCE((SELECT SUM(compressed_bytes) FROM chunks), 0)
+  + COALESCE((SELECT SUM(MAX(0, ${MAX_JOB_COMPRESSED_BYTES} - COALESCE(
+        (SELECT SUM(c.compressed_bytes) FROM chunks c WHERE c.job_id = h.job_id), 0)))
+      FROM handoffs h
+     WHERE h.state IN ('issued', 'exchanging', 'pending_upload')), 0))`;
+
+/** True, inside SQL, while one more job's whole upload fits the blob budget. */
+export const STORAGE_AVAILABLE_SQL = `${COMMITTED_STORAGE_SQL} + ${MAX_JOB_COMPRESSED_BYTES}
+  <= ${BLOB_STORAGE_BUDGET_BYTES}`;
+
+/**
+ * Plays the main database may keep batch rows for (#215).
+ *
+ * A settled batch row keeps about 84 bytes per sent play
+ * (`compactSettledAssignment`, #159), in the main database rather than the
+ * blob one, and a job keeps its rows for as long as it keeps its upload:
+ * dormant ones included. Uploads compress to 20-30 bytes a play, so the blob
+ * budget alone would admit retained jobs whose batch rows need several times
+ * the main database's 500 MB. 3,000,000 plays is ~250 MB of settled rows,
+ * leaving the rest for the rows that hold names (unsettled batches, failures),
+ * job and handoff rows, chunk rows and the audit log. It is above 50 jobs of
+ * `MAX_TRACKS_PER_JOB` (2,100,000), so slots stay the limit until dormant jobs
+ * pile up.
+ */
+export const RETAINED_PLAYS_BUDGET = 3_000_000;
+
+/** Every state whose job may still have batch rows coming or kept. */
+const RETAINING_STATES_SQL = `('${[...SLOT_CONSUMING_STATES, 'dormant'].join("', '")}')`;
+
+/**
+ * Plays the main database holds or has promised batch rows for, as one SQL
+ * expression like `COMMITTED_STORAGE_SQL`.
+ *
+ * A job counts its whole `total_tracks` while it isn't terminal, since that is
+ * what its batch rows grow to, and after it ends until the blob sweep deletes
+ * its chunks, which removes its batch rows in the same statement
+ * (`deleteJobBlobs`). Jobs are found through the state index and the chunk
+ * table, never by scanning every job row, which are kept for good. A handoff
+ * that hasn't produced a job holds its declared `track_count`, which finalize
+ * holds the upload to exactly; once it has a job, the job counts instead.
+ */
+const COMMITTED_PLAYS_SQL = `(
+  COALESCE((SELECT SUM(total_tracks) FROM jobs
+     WHERE id IN (SELECT id FROM jobs WHERE state IN ${RETAINING_STATES_SQL}
+                  UNION SELECT job_id FROM chunks)), 0)
+  + COALESCE((SELECT SUM(track_count) FROM handoffs
+      WHERE state IN ('issued', 'exchanging', 'pending_upload', 'finalizing')
+        AND job_id IS NULL), 0))`;
+
+/**
+ * What admission has left, for the capacity probe. Advisory: `reserveSlot`
+ * checks the same expressions in the statement that takes the room.
+ */
+export async function admissionRoom(sql: Sql): Promise<{
+  slotsUsed: number;
+  storageAvailable: boolean;
+  playsLeft: number;
+}> {
+  const row = await sql.first<{ slots: number; storage: number; plays: number }>(
+    `SELECT ${COMMITTED_SLOTS_SQL} AS slots,
+            (${STORAGE_AVAILABLE_SQL}) AS storage,
+            ${COMMITTED_PLAYS_SQL} AS plays`,
+  );
+  return {
+    slotsUsed: row ? Number(row.slots) : 0,
+    storageAvailable: Boolean(row && Number(row.storage)),
+    playsLeft: Math.max(0, RETAINED_PLAYS_BUDGET - (row ? Number(row.plays) : 0)),
+  };
+}
+
+/**
  * Reserves a slot by inserting the handoff row.
  *
  * Reserved at preflight rather than at activation so capacity cannot fill
@@ -821,18 +915,25 @@ export async function reserveSlot(
     }
   }
 
-  const used = await countCommittedSlots(sql);
-  if (used >= maxConcurrent) {
-    return { ok: false, reason: 'at_capacity' };
-  }
-
+  /*
+    Capacity is checked in the insert itself: a count read first and an insert
+    made second let two accounts' preflights both see the last free slot and
+    both take it (#199). The same goes for blob storage (#198) and the main
+    database's batch rows (#215), which dormant jobs keep holding after their
+    slot is free. No row inserted means the service is full, and the user is
+    told so the same way: it can't take another job until something ends.
+  */
+  let inserted: SqlResult;
   try {
-    await sql.run(
+    inserted = await sql.run(
       `INSERT INTO handoffs (
          id, state, username, live_username, payload_digest, track_count,
          chunk_count, declared_bytes, algorithm_version, exchange_attempts,
          import_id, created_at, updated_at, expires_at
-       ) VALUES (?, 'issued', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+       ) SELECT ?, 'issued', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?
+          WHERE ${COMMITTED_SLOTS_SQL} < ?
+            AND ${STORAGE_AVAILABLE_SQL}
+            AND ${COMMITTED_PLAYS_SQL} + ? <= ${RETAINED_PLAYS_BUDGET}`,
       [
         handoff.id,
         handoff.username,
@@ -846,12 +947,17 @@ export async function reserveSlot(
         nowSec,
         nowSec,
         nowSec + ttlSeconds,
+        maxConcurrent,
+        handoff.trackCount,
       ],
     );
   } catch (e) {
     // The unique index on live_username is the real arbiter; the count above is
     // only an early out. A tab that loses this race gets the same answer.
     return { ok: false, reason: 'already_live' };
+  }
+  if (inserted.changes === 0) {
+    return { ok: false, reason: 'at_capacity' };
   }
   return { ok: true };
 }

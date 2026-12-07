@@ -117,7 +117,9 @@ export const TRACKS_PER_DAY = importBudget(0);
  * 50 D1 queries past ~21,000 tracks left (#158, fixed), and batch rows fill the
  * main database (#159): a settled row now keeps an index and a second per
  * answered entry, about 84 bytes a play, so 50 maximum jobs hold ~180 MB
- * against D1's 500 MB (test/scheduler.test.ts). Whether to raise it is a
+ * against D1's 500 MB (test/scheduler.test.ts). Dormant jobs keep their rows
+ * without a slot, so admission also holds every job's plays, retained ones
+ * included, to `RETAINED_PLAYS_BUDGET` (#215). Whether to raise it is a
  * decision about that margin; the client already warns about imports longer
  * than 60 days.
  */
