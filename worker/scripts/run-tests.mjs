@@ -33,6 +33,15 @@ if (tests.length === 0) {
 }
 
 let failed = 0;
+/** Files that did not pass, in the order they were run.
+ *
+ * Until now the per-file banner was the only place a failure was visible: when
+ * several files fail, the exit code is the last line and the names are
+ * scattered through the log, so a CI reader (or `... | tail`) sees `exit 1`
+ * with nothing naming what broke. 2026-11-30: nine files died on `import 'node:sqlite'`
+ * under Node 20, the log's tail was the last file's `ALL PASSED`, and the red
+ * build had to be bisected by hand. */
+const failures = [];
 for (const test of tests) {
   const out = join(outDir, test.replace(/\.ts$/, '.cjs'));
   const build = spawnSync(esbuild, [
@@ -51,6 +60,7 @@ for (const test of tests) {
   if (build.status !== 0) {
     console.error(`\n${test}: build failed`);
     failed += 1;
+    failures.push(`${test}: build failed (esbuild exit ${build.status})`);
     continue;
   }
 
@@ -58,7 +68,22 @@ for (const test of tests) {
   const run = spawnSync(process.execPath, ['--no-warnings', out], { stdio: 'inherit' });
   if (run.status !== 0) {
     failed += 1;
+    failures.push(`${test}: tests failed (exit ${run.status}${run.signal ? `, signal ${run.signal}` : ''})`);
   }
+}
+
+/* A red build has to say which file went red, or the exit code is the only
+ * surviving evidence of it. On stdout, not stderr: the log being read is
+ * usually `npm test 2>&1 | tail` or a CI step's combined output, and a summary
+ * that a pipe can drop is the same bug one layer down. Printed on green too --
+ * the file count is what tells a reader the run was not silently truncated. */
+if (failures.length > 0) {
+  console.log(`\n${failures.length} of ${tests.length} test file(s) failed:`);
+  for (const line of failures) {
+    console.log(`  - ${line}`);
+  }
+} else {
+  console.log(`\nall ${tests.length} test file(s) passed`);
 }
 
 process.exit(failed === 0 ? 0 : 1);
