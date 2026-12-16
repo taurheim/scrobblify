@@ -12,8 +12,13 @@ import { defineConfig } from '@playwright/test';
 
   Its own port and never a reused server: `VUE_APP_*` is inlined at compile
   time, so adopting a server started without it would test nothing.
+
+  Override with UNREACHABLE_WORKER_PORT so parallel worktrees don't collide
+  on 8471 (a separate variable from PORT: a default-config server already
+  holds PORT with a build that has no VUE_APP_BACKGROUND_API). See "Local
+  servers and ports" in AGENTS.md.
 */
-const PORT = 8471;
+const PORT = Number(process.env.UNREACHABLE_WORKER_PORT) || 8471;
 
 export default defineConfig({
   testDir: './tests/unreachable-worker',
