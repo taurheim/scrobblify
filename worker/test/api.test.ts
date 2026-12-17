@@ -934,10 +934,46 @@ async function main() {
     check('a hashed chunk is accepted', ok.status === 200, await ok.clone().text());
     check('it is stored', blobs.data.size === 1);
 
-    const wrongDigest = await handleRequest(env, req(`/scrobblify/handoff/${handoffId}/chunk/1?count=10`, {
+    const wrongDigest = await handleRequest(env, req(`/scrobblify/handoff/${handoffId}/chunk/0?count=10`, {
       method: 'PUT', token, headers: { 'X-Chunk-Digest': 'deadbeef' }, body: gz as any,
     }));
     check('a mis-hashed chunk is refused', wrongDigest.status === 400);
+  }
+
+  console.log('\n-- a chunk index is bounded by the handoff\'s chunk_count --');
+  {
+    /*
+      `uploadChunk` caps the bytes, not the index. Without a route-level bound a
+      crafted client could PUT chunk/9999 (or any index past chunk_count) and park
+      blob storage the job's size cap never counted. A valid digest must not help:
+      the index is refused before the bytes are looked at.
+    */
+    const sql = freshSql();
+    const blobs = new MemoryBlobs();
+    const env = makeEnv(sql, blobs);
+    const handoffId = randomId();
+    await sql.run(
+      `INSERT INTO handoffs (id, state, username, live_username, payload_digest, track_count,
+          chunk_count, declared_bytes, algorithm_version, job_id, created_at, updated_at, expires_at)
+       VALUES (?, 'pending_upload', 'listener', 'listener', 'd', 10, 1, 100, ?, 'job-1', ?, ?, ?)`,
+      [handoffId, ALGORITHM_VERSION, NOW, NOW, NOW + 3600],
+    );
+    const token = await issueSession('listener', SIGNING, NOW);
+    const gz = await gzip(tracksNdjson(10));
+
+    const past = await handleRequest(env, req(`/scrobblify/handoff/${handoffId}/chunk/1?count=10`, {
+      method: 'PUT', token, headers: { 'X-Chunk-Digest': await sha256Hex(gz) }, body: gz as any,
+    }));
+    const pastBody: any = await past.clone().json();
+    check('an index at the declared chunk_count is refused', past.status === 400, past.status);
+    check('and names the index reason', pastBody.reason === 'chunk_index_out_of_range', pastBody);
+    check('no blob is stored for an out-of-range index', blobs.data.size === 0, blobs.data.size);
+
+    // Off-by-one guard: the last valid index (chunk_count - 1 == 0) is accepted.
+    const edge = await handleRequest(env, req(`/scrobblify/handoff/${handoffId}/chunk/0?count=10`, {
+      method: 'PUT', token, headers: { 'X-Chunk-Digest': await sha256Hex(gz) }, body: gz as any,
+    }));
+    check('the last valid index is accepted', edge.status === 200, await edge.clone().text());
   }
 
   console.log('\n-- uploading into a handoff that is not expecting data --');
