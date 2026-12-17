@@ -842,6 +842,17 @@ export async function handleRequest(env: ApiEnv, request: Request): Promise<Resp
       return json(env, { ok: false, reason: 'missing_digest' }, 400);
     }
     const chunkIndex = Number(chunkMatch[2]);
+    /*
+      The index addresses a fixed CHUNK_TRACKS window into the job, so anything
+      at or past the handoff's declared chunk_count points outside its tracks.
+      `uploadChunk` only caps the *bytes*, not the index, so without this a
+      crafted client could park chunks (and blob storage) at arbitrary high
+      indexes finalise will never read, and the job's size cap is set by
+      chunk_count * MAX_COMPRESSED_BYTES, which it would then blow past.
+    */
+    if (chunkIndex >= handoff.chunk_count) {
+      return json(env, { ok: false, reason: 'chunk_index_out_of_range' }, 400);
+    }
     const result = await uploadChunk(env.sql, env.blobs, {
       jobId: handoff.job_id,
       chunkIndex,
