@@ -717,24 +717,19 @@ interface BatchResult {
 }
 
 /**
- * Scrobbles on one UTC day: what Last.fm has stored, read once per run, plus
- * what this run has sent there since, so later batches in the same tick see
- * their predecessors without asking again.
+ * What Last.fm currently holds on one UTC day: the stored count, or — while
+ * reads are refused for want of Pro (error 33) — the same blind estimate the
+ * day is budgeted from, `blindUsage` of this job's own sends there. Any other
+ * read error is rethrown so the caller can fail or park the job as before.
  */
-async function usedOnDay(
+async function readDayCount(
   env: SchedulerEnv,
   job: JobRow,
   sessionKey: string,
   daySec: number,
-  dayUsage: Map<number, number>,
 ): Promise<number> {
-  const known = dayUsage.get(daySec);
-  if (known !== undefined) {
-    return known;
-  }
-  let stored: number;
   try {
-    stored = await env.lastfm.countScrobbles(
+    return await env.lastfm.countScrobbles(
       job.username,
       daySec,
       nextUtcDayStartSec(daySec) - 1,
@@ -751,10 +746,53 @@ async function usedOnDay(
     if (!isProRequiredError(error)) {
       throw error;
     }
-    stored = blindUsage(await sentOnDay(env.sql, job.id, daySec));
+    return blindUsage(await sentOnDay(env.sql, job.id, daySec));
   }
+}
+
+/**
+ * Scrobbles on one UTC day as this run knows it: the library count it last
+ * read, plus what this run has sent there since, so the batches of a tick see
+ * their predecessors' sends without a second read between every track.
+ */
+async function usedOnDay(
+  env: SchedulerEnv,
+  job: JobRow,
+  sessionKey: string,
+  daySec: number,
+  dayUsage: Map<number, number>,
+): Promise<number> {
+  const known = dayUsage.get(daySec);
+  if (known !== undefined) {
+    return known;
+  }
+  const stored = await readDayCount(env, job, sessionKey, daySec);
   dayUsage.set(daySec, stored);
   return stored;
+}
+
+/**
+ * Re-reads the days a batch is about to touch, once per batch rather than once
+ * per run, so the user's own scrobbler landing during this tick is counted
+ * before the next batch goes out. The value only ever moves up: a fresh read
+ * can lag the plays this run just sent (Last.fm has not indexed them yet), and
+ * taking it alone would under-count the day and overshoot the cap, so the
+ * larger of the fresh read and what the run already counted wins.
+ */
+async function refreshDayUsage(
+  env: SchedulerEnv,
+  job: JobRow,
+  sessionKey: string,
+  candidates: AssignedTrack[],
+  dayUsage: Map<number, number>,
+): Promise<void> {
+  const days = new Set(candidates.map((a) => utcDayStartSec(a.timestampSec)));
+  for (const daySec of days) {
+    // eslint-disable-next-line no-await-in-loop
+    const fresh = await readDayCount(env, job, sessionKey, daySec);
+    const counted = dayUsage.get(daySec);
+    dayUsage.set(daySec, counted === undefined ? fresh : Math.max(counted, fresh));
+  }
 }
 
 type CapPlan =
@@ -791,6 +829,11 @@ async function planAgainstDailyCap(
   dayUsage: Map<number, number>,
   nowSec: number,
 ): Promise<CapPlan> {
+  /* Re-read once per batch, not once per run: the user's listening between two
+     batches of a tick otherwise fills the day unseen and the next batch
+     overshoots the cap. */
+  await refreshDayUsage(env, job, sessionKey, candidates, dayUsage);
+
   let failing = 0;
   while (failing < candidates.length
     && !repeats[failing]
