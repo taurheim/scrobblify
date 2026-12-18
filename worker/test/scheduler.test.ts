@@ -170,6 +170,13 @@ class FakeLastFm {
   /** Every read refused as Last.fm does for a key whose owner has no Pro. */
   public readsRefused = false;
 
+  /**
+   * Called after each `scrobbleBatch` returns, with that call's index. The test
+   * uses it to model the user's own scrobbler landing plays on the same day
+   * while this tick is still running, between two of the worker's batches.
+   */
+  public onScrobbleBatch?: (callIndex: number) => void;
+
   constructor(public script: Script[] = []) {}
 
   async scrobbleBatch(entries: ScrobbleEntry[], sessionKey: string): Promise<BatchScrobbleResult> {
@@ -197,6 +204,9 @@ class FakeLastFm {
         this.stored.set(day, (this.stored.get(day) ?? 0) + 1);
       }
     });
+    if (this.onScrobbleBatch) {
+      this.onScrobbleBatch(this.sent.length - 1);
+    }
     return {
       accepted: outcomes.filter((o) => o.accepted).length,
       ignored: outcomes.filter((o) => !o.accepted).length,
@@ -1868,6 +1878,35 @@ async function main() {
       { lost: lost.slice(0, 2), resent: resent.slice(0, 2) });
     const job = await h.job();
     check('and the job carries on', job.state === 'active' || job.state === 'completed', job.state);
+  }
+
+  console.log('\n-- the day is re-read before each batch, so the user listening between batches is counted --');
+  {
+    // Default (old) job: synthetic timestamps, so every play lands on today's UTC
+    // day. Start that day at 600 scrobbles: 100 short of the 700 import budget.
+    const today = utcDayStartSec(NOW);
+    const h = await harness({ total: 100 });
+    h.fake.stored.set(today, 600);
+    // After the first 50-play batch lands, the user's own scrobbler adds 60 more
+    // plays to the same day before the next batch is planned. Reading the count
+    // once per run misses those 60; re-reading per batch sees the day is full.
+    h.fake.onScrobbleBatch = (i) => {
+      if (i === 0) h.fake.stored.set(today, (h.fake.stored.get(today) ?? 0) + 60);
+    };
+    await runTick(h.env, NOW);
+    const sentToday = h.fake.sent
+      .flatMap((s) => s.entries.map((e) => e.timestampSec))
+      .filter((sec) => utcDayStartSec(sec) === today);
+    check('the first batch still goes out full',
+      h.fake.sent.length >= 1 && h.fake.sent[0].entries.length === 50, h.fake.sent.length);
+    check('the second batch is held back once the re-read sees the user filled the day',
+      sentToday.length === 50, sentToday.length);
+    const job = await h.job();
+    check('the held-back plays are not counted as scrobbled',
+      job.scrobbled_count === 50, job.scrobbled_count);
+    check('and the job waits for the next day rather than overshooting the cap',
+      job.state === 'active' && job.state_reason === DAY_FULL_REASON,
+      { state: job.state, reason: job.state_reason });
   }
 
   console.log('\n-- just after midnight it waits for room, not for tomorrow --');
