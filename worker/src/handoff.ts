@@ -611,6 +611,9 @@ export async function finalize(
   return { ok: true, jobId: handoff.job_id, alreadyActive: false };
 }
 
+/** Queries `failHandoff` spends on one handoff: its read and the batch that fails it. */
+export const HANDOFF_REAP_QUERIES = 2;
+
 /**
  * Reaps abandoned handoffs.
  *
@@ -618,13 +621,21 @@ export async function finalize(
  * credential behind. Reaping is a conditional update with a freshness check,
  * never an unconditional delete, so it cannot race an upload that is still
  * making progress.
+ *
+ * Oldest first, and at most `limit` of them (-1: all). The cron tick shares
+ * one D1 query budget with the scheduler (`TICK_QUERY_BUDGET`), and each one
+ * costs `HANDOFF_REAP_QUERIES`, so a burst of expiries used to push the
+ * invocation past its 50 queries before any job ran (#211). Any left over are
+ * reaped by a later tick.
  */
-export async function reapExpiredHandoffs(sql: Sql, nowSec: number): Promise<number> {
+export async function reapExpiredHandoffs(sql: Sql, nowSec: number, limit = -1): Promise<number> {
   const stale = await sql.all<HandoffRow>(
     `SELECT * FROM handoffs
       WHERE state IN ('issued','exchanging','pending_upload','finalizing')
-        AND expires_at <= ?`,
-    [nowSec],
+        AND expires_at <= ?
+      ORDER BY expires_at ASC
+      LIMIT ?`,
+    [nowSec, limit],
   );
   for (const handoff of stale) {
     // eslint-disable-next-line no-await-in-loop

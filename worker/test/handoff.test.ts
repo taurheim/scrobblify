@@ -444,6 +444,26 @@ async function main() {
   check('abandoned credential destroyed', abandoned.session_key_ct === null);
   check('abandoned job released its slot', abandoned.live_username === null);
 
+  // The cron tick shares one query budget with the reaper, so it asks for a
+  // few at a time (#211): the oldest expiries first, the rest on a later tick.
+  const dbLimit = freshDb();
+  const staggered: string[] = [];
+  for (const [n, user] of ['amy', 'ben', 'cat'].entries()) {
+    // eslint-disable-next-line no-await-in-loop
+    const p = await preflight(dbLimit, req(user), SIGNING_KEY, CALLBACK, NOW + 30 - 10 * n) as any;
+    staggered.push(p.handoffId);
+  }
+  const handoffState = async (id: string) => (await dbLimit.first<any>(
+    'SELECT state FROM handoffs WHERE id = ?', [id],
+  )).state;
+  check('a limited reap stops at its limit', (await reapExpiredHandoffs(dbLimit, NOW + 7200, 2)) === 2);
+  check('having taken the oldest expiries first',
+    (await handoffState(staggered[2])) === 'failed' && (await handoffState(staggered[1])) === 'failed'
+      && (await handoffState(staggered[0])) === 'issued',
+    await Promise.all(staggered.map(handoffState)));
+  check('the rest are reaped next time', (await reapExpiredHandoffs(dbLimit, NOW + 7200, 2)) === 1
+    && (await handoffState(staggered[0])) === 'failed');
+
   // A reaper firing while a finalize commits must not undo a live job.
   const db8 = freshDb();
   const p8 = await preflight(db8, req('alice', 10), SIGNING_KEY, CALLBACK, NOW) as any;

@@ -11,7 +11,6 @@ import { SqlBlobs } from './blobs';
 import { LastFmClient } from './lastfm';
 import { handleRequest, ApiEnv } from './api';
 import { runTick } from './scheduler';
-import { reapExpiredHandoffs } from './handoff';
 import { PostHogAnalytics } from './analytics';
 
 export interface Env {
@@ -135,10 +134,7 @@ export default {
       return;
     }
     ctx.waitUntil((async () => {
-      // Reaping first: an abandoned handoff holds both a concurrency slot and
-      // a permanent write credential, and neither should outlive the tab that
-      // created it.
-      const reaped = await reapExpiredHandoffs(api.sql, nowSec);
+      // Reaps expired handoffs too, within the same query budget (#211).
       const report = await runTick(
         {
           sql: api.sql,
@@ -149,7 +145,7 @@ export default {
         },
         nowSec,
       );
-      console.log('tick', JSON.stringify({ reaped, ...report }));
+      console.log('tick', JSON.stringify(report));
     })());
   },
 };
