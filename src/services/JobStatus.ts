@@ -42,6 +42,9 @@ export interface StatusView {
 
 const SAFE_TO_CLOSE = 'Scrobbling remotely, it\'s safe to close this tab.';
 const UPLOADING = 'Uploading your tracks…';
+const UPLOAD_STALLED = 'This upload didn\'t finish. Cancel it to start again.';
+// The largest upload is a few MB, so a job pending this long isn't being uploaded.
+const PENDING_STALLED_SECONDS = 5 * 60;
 const SIGN_IN_HINT = 'Sign in to manage it';
 const LASTFM_URL = 'https://www.last.fm';
 const MANAGE: StatusAction[] = ['moveBack', 'cancel'];
@@ -203,9 +206,15 @@ export function viewFromJob(
         Approved on Last.fm, its tracks not all uploaded yet: nothing sends
         until they are, so no finish date, no "safe to close" and nothing to
         pause or take back. A browser whose upload failed withdraws it; one
-        that couldn't leaves it to the worker's reaper, or Cancel.
+        that couldn't leaves it to the worker's reaper, or Cancel. An upload
+        takes seconds, so one still pending minutes later has nobody behind
+        it (a second approval that got no session, #182).
       */
-      return view({ bar: progress, line: UPLOADING, secondary: ['cancel'] });
+      return view({
+        bar: progress,
+        line: opts.nowSec - job.createdAt >= PENDING_STALLED_SECONDS ? UPLOAD_STALLED : UPLOADING,
+        secondary: ['cancel'],
+      });
     case 'active': {
       let lineParts: LinePart[] = [{ text: `This will finish around ${longDate(job.estimatedCompletionSec || opts.nowSec)}` }];
       if (reason === DAY_FULL_REASON) {

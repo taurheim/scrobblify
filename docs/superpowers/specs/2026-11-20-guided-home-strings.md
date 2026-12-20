@@ -295,6 +295,7 @@ New strings shipped with the status page. Placeholder copy; rewrite in place.
 | `takeBack.stuck` | Take-back copied the tracks back but the server job couldn't be stopped (error dialog, then back to the status page) | Your tracks were copied back, but the background import could not be stopped, so this browser will not resume them yet. Use "Scrobble the rest locally" again in a moment. |
 | `takeBack.signInFailed` | "Scrobble the rest locally" through Last.fm, and the sign-in failed (error dialog, then back to the status page) | Couldn't move your progress back. It's safe on our server. |
 | `status.pending` | `pending`: approved on Last.fm, the browser's upload not finished (nothing sends yet; Cancel is the only button, and it rechecks every 30 seconds) | Uploading your tracks… |
+| `status.pending.stalled` | `pending` for 5 minutes or more: nobody is uploading to it (a second Last.fm approval that got no session, #182); Cancel is still the only button | This upload didn't finish. Cancel it to start again. |
 
 Reused: `status.checking` is now shown (with `status.checking.retry`) when
 Home can't get an answer about the job, rather than the start page.

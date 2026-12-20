@@ -11,10 +11,11 @@
  *   callback  -> exchanging -> pending_upload   (job row + credential created)
  *   finalize  -> finalizing -> active
  *
- * and the two ways a browser withdraws one: `abandonHandoff` (issued -> failed,
- * no session, nobody approved it) and `withdrawUpload` (pending_upload ->
- * failed with its job cancelled, the handoff user's session, the upload
- * failed).
+ * and the ways one is withdrawn: `abandonHandoff` (issued -> failed, no
+ * session, nobody approved it), `withdrawUpload` (pending_upload -> failed
+ * with its job cancelled, the handoff user's session, the upload failed) and
+ * a second approval by the same account before any upload
+ * (`withdrawIfApprovedAgain`, #182).
  *
  * Every transition is a compare-and-set from the expected prior state, because
  * duplicate callbacks are routine: link scanners, prefetchers and a user's
@@ -44,6 +45,27 @@ export const HANDOFF_TTL_SECONDS = 60 * 60;
 
 /** Bounded retries for a stalled auth.getSession before giving up. */
 const MAX_EXCHANGE_ATTEMPTS = 3;
+
+/**
+ * How long a callback that finds another one mid-exchange waits for it to
+ * settle: past `auth.getSession`'s own 15s timeout (`REQUEST_TIMEOUT_MS` in
+ * lastfm.ts) and the writes after it, so only a hung or vanished exchange
+ * outlasts it. Polled every 250ms for the first 2s, then every second, to
+ * stay well inside Workers Free's 50 queries per invocation.
+ */
+const EXCHANGE_SETTLE_MS = 20_000;
+const EXCHANGE_SETTLE_FAST_POLL_MS = 250;
+const EXCHANGE_SETTLE_FAST_FOR_MS = 2000;
+const EXCHANGE_SETTLE_SLOW_POLL_MS = 1000;
+
+/**
+ * How many tokens other than the winner's one handoff asks Last.fm about
+ * (`takeOverStalledExchange`, `withdrawIfApprovedAgain`). A replay used to
+ * cost no Last.fm call at all, and anyone holding the state can send one with
+ * any token, so each is counted in `exchange_attempts` (the claim counted
+ * one) and refused past this. A genuine second approval needs one.
+ */
+const MAX_OTHER_TOKEN_EXCHANGES = 3;
 
 /**
  * Pinned into every job created by this code. A worker that no longer
@@ -205,7 +227,9 @@ export type CallbackResult =
       /** The browser that preflighted it withdrew it (`abandonHandoff`). */
       | 'abandoned'
       /** A replay of an exchanged handoff with a token other than the winner's. */
-      | 'replay';
+      | 'replay'
+      /** Ended while this exchange waited on Last.fm, by a second approval taking it over. */
+      | 'superseded';
   };
 
 /**
@@ -224,7 +248,13 @@ export type CallbackResult =
  * **Credential and owner are written together.** The encrypted session key is
  * inserted in the same batch as the job row that owns it. Writing the
  * credential first and failing before the row exists leaves unreachable
- * ciphertext holding permanent write access to a stranger's account.
+ * ciphertext holding permanent write access to a stranger's account. And
+ * both land only while the handoff is still `exchanging`: one ended meanwhile
+ * (by the reaper, or a second approval taking over a stalled exchange) gets
+ * no job, and the key is discarded.
+ *
+ * `options.exchangeSettleMs` shortens the wait for another callback's
+ * exchange, for tests.
  */
 export async function handleCallback(
   sql: Sql,
@@ -233,7 +263,9 @@ export async function handleCallback(
   signingKey: string,
   credentialKey: string,
   nowSec: number,
+  options: { exchangeSettleMs?: number } = {},
 ): Promise<CallbackResult> {
+  const settleMs = options.exchangeSettleMs ?? EXCHANGE_SETTLE_MS;
   const verified = await verifyHandoffState(params.state, signingKey, nowSec);
   if (!verified || !params.token) {
     return { ok: false, reason: 'bad_state' };
@@ -254,17 +286,12 @@ export async function handleCallback(
   // preflighted holds it, and the API answers this outcome with a session for
   // the handoff's account. A link the victim approved would otherwise give its
   // author that session for the price of any token (#157). Genuine duplicates
-  // carry the token Last.fm sent, so they still get through.
+  // carry the token Last.fm sent, so they still get through. Another token
+  // never gets a session; one Last.fm says is the same account's may only
+  // withdraw a job nobody has started uploading to (#182).
   const tokenHash = await sha256Hex(new TextEncoder().encode(params.token));
   if (handoff.state !== 'issued') {
-    if (handoff.job_id) {
-      return replayOutcome(handoff, tokenHash);
-    }
-    // A failed handoff never becomes a job, whoever approves it later (#165).
-    if (handoff.state === 'failed') {
-      return { ok: false, reason: handoff.failure_reason === 'abandoned' ? 'abandoned' : 'exchange_failed' };
-    }
-    return { ok: false, reason: 'bad_state' };
+    return answerLateCallback(sql, client, handoff, params.token, tokenHash, nowSec, settleMs);
   }
   if (handoff.expires_at <= nowSec) {
     await failHandoff(sql, handoff.id, 'expired', nowSec);
@@ -286,10 +313,10 @@ export async function handleCallback(
     const current = await sql.first<HandoffRow>('SELECT * FROM handoffs WHERE id = ?', [
       handoff.id,
     ]);
-    if (current && current.job_id) {
-      return replayOutcome(current, tokenHash);
+    if (!current) {
+      return { ok: false, reason: 'unknown' };
     }
-    return { ok: false, reason: 'bad_state' };
+    return answerLateCallback(sql, client, current, params.token, tokenHash, nowSec, settleMs);
   }
 
   let session: { sessionKey: string; username: string };
@@ -348,7 +375,7 @@ export async function handleCallback(
       return { ok: false, reason: 'already_live' };
     }
     if (adopted.changes === 0) {
-      return { ok: false, reason: 'bad_state' };
+      return endedDuringExchange(sql, handoff.id);
     }
     /*
       Checked again now the handoff holds the name. Between the read above and
@@ -374,7 +401,20 @@ export async function handleCallback(
   const jobId = randomId();
   const encrypted = await encryptCredential(session.sessionKey, credentialKey, jobId);
 
-  await sql.batch([
+  /*
+    The handoff is claimed first and the job inserted only if that claim
+    landed, in one transaction. A handoff ended while this exchange waited on
+    Last.fm (the reaper, or a second approval taking over a stalled exchange)
+    used to get the job anyway: `pending`, holding the key and the account,
+    pointed at by nothing that would ever end it.
+  */
+  const created = await sql.batch([
+    {
+      query: `UPDATE handoffs
+                 SET state = 'pending_upload', job_id = ?, updated_at = ?
+               WHERE id = ? AND state = 'exchanging'`,
+      params: [jobId, nowSec, handoff.id],
+    },
     {
       query: `INSERT INTO jobs (
                 id, username, live_username, state, generation, locked_until,
@@ -383,7 +423,8 @@ export async function handleCallback(
                 last_run_at, next_eligible_at, consecutive_failures,
                 daily_window_count, probing, import_id, created_at, updated_at,
                 credential_expires_at
-              ) VALUES (?, ?, ?, 'pending', 0, 0, ?, ?, ?, 1, ?, 0, 0, 0, 0, 0, 0, 0, 0, ?, ?, ?, ?)`,
+              ) SELECT ?, ?, ?, 'pending', 0, 0, ?, ?, ?, 1, ?, 0, 0, 0, 0, 0, 0, 0, 0, ?, ?, ?, ?
+                 WHERE EXISTS (SELECT 1 FROM handoffs WHERE id = ? AND job_id = ? AND state = 'pending_upload')`,
       params: [
         jobId,
         username,
@@ -399,19 +440,28 @@ export async function handleCallback(
         nowSec,
         nowSec,
         nowSec + CREDENTIAL_TTL_SECONDS,
+        handoff.id,
+        jobId,
       ],
     },
-    {
-      query: `UPDATE handoffs
-                 SET state = 'pending_upload', job_id = ?, updated_at = ?
-               WHERE id = ? AND state = 'exchanging'`,
-      params: [jobId, nowSec, handoff.id],
-    },
   ]);
+  if (created[0].changes === 0) {
+    // Ended meanwhile; nothing was stored, and the key goes out of scope here.
+    return endedDuringExchange(sql, handoff.id);
+  }
 
   return {
     ok: true, handoffId: handoff.id, jobId, alreadyDone: false, username: session.username,
   };
+}
+
+/** The answer for an exchange whose handoff stopped being `exchanging` under it. */
+async function endedDuringExchange(sql: Sql, handoffId: string): Promise<CallbackResult> {
+  const ended = await sql.first<HandoffRow>('SELECT * FROM handoffs WHERE id = ?', [handoffId]);
+  if (!ended || ended.state !== 'failed') {
+    return { ok: false, reason: 'bad_state' };
+  }
+  return { ok: false, reason: ended.failure_reason === 'reaped' ? 'expired' : 'superseded' };
 }
 
 /**
@@ -434,6 +484,205 @@ function replayOutcome(handoff: HandoffRow, tokenHash: string): CallbackResult {
 }
 
 /**
+ * Answers a callback for a handoff that is no longer `issued`: a duplicate, a
+ * second approval, or one arriving after the handoff ended.
+ *
+ * One still `exchanging` is waited for first. Answering `bad_state` at once
+ * stranded the job the exchange went on to make exactly as a `replay` did
+ * (#182), and turned a genuine duplicate's success into an error. One that
+ * outlasts the wait is taken over if this callback can prove it is an
+ * approval of the same handoff (`takeOverStalledExchange`); otherwise it is
+ * left alone and this callback answers `bad_state`.
+ */
+async function answerLateCallback(
+  sql: Sql,
+  client: LastFmClient,
+  found: HandoffRow,
+  token: string,
+  tokenHash: string,
+  nowSec: number,
+  settleMs: number,
+): Promise<CallbackResult> {
+  const read = () => sql.first<HandoffRow>('SELECT * FROM handoffs WHERE id = ?', [found.id]);
+  let handoff: HandoffRow | null = found;
+  // The account this callback's token was exchanged for, once asked: tokens are single-use.
+  let provenAccount: string | null | undefined;
+  const started = Date.now();
+  while (handoff && handoff.state === 'exchanging' && Date.now() - started < settleMs) {
+    const pollMs = Date.now() - started < EXCHANGE_SETTLE_FAST_FOR_MS
+      ? EXCHANGE_SETTLE_FAST_POLL_MS
+      : EXCHANGE_SETTLE_SLOW_POLL_MS;
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((resolve) => { setTimeout(resolve, Math.min(pollMs, settleMs)); });
+    // eslint-disable-next-line no-await-in-loop
+    handoff = await read();
+  }
+  if (handoff && handoff.state === 'exchanging') {
+    const takeover = await takeOverStalledExchange(sql, client, handoff, token, tokenHash, nowSec);
+    if (takeover.answer) {
+      return takeover.answer;
+    }
+    // Not ours to end, or it moved on while Last.fm was asked.
+    provenAccount = takeover.account;
+    handoff = await read();
+  }
+  if (!handoff) {
+    return { ok: false, reason: 'unknown' };
+  }
+  if (handoff.job_id) {
+    const outcome = replayOutcome(handoff, tokenHash);
+    if (!outcome.ok) {
+      await withdrawIfApprovedAgain(sql, client, handoff, token, nowSec, provenAccount);
+    }
+    return outcome;
+  }
+  // A failed handoff never becomes a job, whoever approves it later (#165).
+  if (handoff.state === 'failed') {
+    return { ok: false, reason: handoff.failure_reason === 'abandoned' ? 'abandoned' : 'exchange_failed' };
+  }
+  return { ok: false, reason: 'bad_state' };
+}
+
+/**
+ * Ends an exchange that outlasted `EXCHANGE_SETTLE_MS`: its `auth.getSession`
+ * hung past its own timeout, or its invocation is gone. Until the reaper, an
+ * hour after preflight, it held the account (named) and counted as "on its
+ * way" in `/import/:id`, and if it did finish it made a job whose session went
+ * to a response nobody read: the browser waiting on this callback was left
+ * with a `pending` job it could never upload to (#182).
+ *
+ * Only for a callback that proves it approved this handoff: the same token
+ * (a duplicate of the stalled request), or another that Last.fm exchanges for
+ * the handoff's account, or for any account while an anonymous handoff hasn't
+ * adopted one. Junk or another account's token changes nothing. The new key,
+ * if any, is discarded.
+ *
+ * Safe because an `exchanging` handoff has no job and no stored key yet, and
+ * the exchange stores both only while the handoff is still `exchanging`
+ * (`handleCallback`'s creation batch). So whichever lands first wins: this
+ * failure, and the exchange then stores nothing; or the job, and this
+ * compare-and-set fails and the caller answers as for any later callback.
+ * Returns the answer for this callback when it took the exchange over, and
+ * the account its token was exchanged for (null: refused, or past
+ * `MAX_OTHER_TOKEN_EXCHANGES`; undefined: not asked), since the token can't
+ * be exchanged again.
+ */
+async function takeOverStalledExchange(
+  sql: Sql,
+  client: LastFmClient,
+  handoff: HandoffRow,
+  token: string,
+  tokenHash: string,
+  nowSec: number,
+): Promise<{ answer?: CallbackResult; account?: string | null }> {
+  const sameToken = !!handoff.exchange_token_hash && handoff.exchange_token_hash === tokenHash;
+  let account = '';
+  if (!sameToken) {
+    const exchanged = await exchangeOtherToken(sql, client, handoff.id, token);
+    if (!exchanged) {
+      return { account: null };
+    }
+    account = exchanged;
+  }
+  const failed = await failHandoff(
+    sql,
+    handoff.id,
+    sameToken ? 'exchange_stalled' : 'duplicate_approval',
+    nowSec,
+    'exchanging',
+    { ownedBy: sameToken ? undefined : account },
+  );
+  const proven = sameToken ? undefined : account;
+  if (!failed) {
+    return { account: proven };
+  }
+  return { answer: { ok: false, reason: sameToken ? 'exchange_failed' : 'replay' }, account: proven };
+}
+
+/**
+ * Withdraws the job a handoff's first approval made, when a second approval
+ * by the same account arrives before any of it is uploaded (#182).
+ *
+ * Last.fm can redirect one handoff twice with different tokens (the approval
+ * given twice, two authorise pages approved). The first callback makes the
+ * job and its session goes to a response the browser abandoned; the second
+ * is the one the browser sees, and its token isn't the winner's, so it is a
+ * `replay` and gets no session (#157). Nobody can then upload to that job,
+ * but it holds the account (`/job/live`, the status page's "Uploading your
+ * tracks…") and a capacity slot until reaped, an hour later.
+ *
+ * The token is the proof. Only one that Last.fm exchanges for the handoff's
+ * own account counts, so the caller is the person who approved it; any other
+ * token, an attacker's junk or another account's, changes nothing. The new
+ * key is discarded: this only ever takes away.
+ *
+ * Only from `pending_upload`, and only while no chunk exists, checked in the
+ * same statement that fails the handoff. A chunk means whoever holds the
+ * session is uploading (another tab), and a finalize needs every chunk, so a
+ * running or activating job is never touched. What remains is a session holder
+ * that hasn't sent its first chunk yet: its upload is then refused and its
+ * browser carries on locally, as after any failed upload.
+ *
+ * `provenAccount` is what this callback's token was already exchanged for
+ * (null if Last.fm refused it or it wasn't asked): a token exchanges only
+ * once.
+ */
+async function withdrawIfApprovedAgain(
+  sql: Sql,
+  client: LastFmClient,
+  handoff: HandoffRow,
+  token: string,
+  nowSec: number,
+  provenAccount?: string | null,
+): Promise<void> {
+  if (handoff.state !== 'pending_upload' || !handoff.job_id || !handoff.username) {
+    return;
+  }
+  // Cheap first, so a duplicate during an upload doesn't call Last.fm.
+  const uploading = await sql.first<{ n: number }>(
+    'SELECT 1 AS n FROM chunks WHERE job_id = ? LIMIT 1', [handoff.job_id],
+  );
+  if (uploading) {
+    return;
+  }
+  const account = provenAccount !== undefined
+    ? provenAccount
+    : await exchangeOtherToken(sql, client, handoff.id, token);
+  if (!account || account !== normalizeUsername(handoff.username)) {
+    return;
+  }
+  await failHandoff(sql, handoff.id, 'duplicate_approval', nowSec, 'pending_upload', { beforeUpload: true });
+}
+
+/**
+ * The (normalised) account Last.fm exchanges a token other than the winner's
+ * for, or null: refused by Last.fm, for any reason, or past
+ * `MAX_OTHER_TOKEN_EXCHANGES` for this handoff. The session key is dropped
+ * here; it is only ever proof of who approved.
+ */
+async function exchangeOtherToken(
+  sql: Sql,
+  client: LastFmClient,
+  handoffId: string,
+  token: string,
+): Promise<string | null> {
+  // Counted before asking, so concurrent replays can't overrun the bound.
+  const counted = await sql.run(
+    `UPDATE handoffs SET exchange_attempts = exchange_attempts + 1
+      WHERE id = ? AND state IN ('exchanging', 'pending_upload') AND exchange_attempts < ?`,
+    [handoffId, 1 + MAX_OTHER_TOKEN_EXCHANGES],
+  );
+  if (counted.changes === 0) {
+    return null;
+  }
+  try {
+    return normalizeUsername((await client.getSession(token)).username) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Terminates a handoff and releases its slot.
  *
  * Guarded against clobbering a terminal row: a reaper firing while a finalize
@@ -443,7 +692,11 @@ function replayOutcome(handoff: HandoffRow, tokenHash: string): CallbackResult {
  * handoff did fail, so a finalize that won the race keeps its job.
  *
  * `onlyFrom` restricts it to a handoff in that state (a compare-and-set), for
- * callers acting on a state they read earlier. Returns whether it failed it.
+ * callers acting on a state they read earlier. `beforeUpload` restricts it to
+ * one whose job has no chunk yet, checked in the same statement, so an upload
+ * landing meanwhile keeps it. `ownedBy` restricts it to a handoff for that
+ * (normalised) account or one that hasn't adopted any yet. Returns whether it
+ * failed it.
  */
 export async function failHandoff(
   sql: Sql,
@@ -451,30 +704,39 @@ export async function failHandoff(
   reason: string,
   nowSec: number,
   onlyFrom?: HandoffState,
+  opts: { beforeUpload?: boolean; ownedBy?: string } = {},
 ): Promise<boolean> {
   const handoff = await sql.first<HandoffRow>('SELECT * FROM handoffs WHERE id = ?', [handoffId]);
   if (!handoff || isTerminalHandoffState(handoff.state) || (onlyFrom && handoff.state !== onlyFrom)) {
     return false;
   }
+  const beforeUpload = !!opts.beforeUpload && !!handoff.job_id;
+  const owned = opts.ownedBy !== undefined;
   const statements: { query: string; params: unknown[] }[] = [
     {
       query: `UPDATE handoffs
                  SET state = 'failed', live_username = NULL, failure_reason = ?, updated_at = ?
                WHERE id = ? AND state NOT IN ('active', 'failed', 'reaped')
-                 ${onlyFrom ? 'AND state = ?' : ''}`,
-      params: [reason, nowSec, handoffId, ...(onlyFrom ? [onlyFrom] : [])],
+                 ${onlyFrom ? 'AND state = ?' : ''}
+                 ${beforeUpload ? 'AND NOT EXISTS (SELECT 1 FROM chunks WHERE job_id = ?)' : ''}
+                 ${owned ? "AND (username = '' OR username = ?)" : ''}`,
+      params: [
+        reason, nowSec, handoffId,
+        ...(onlyFrom ? [onlyFrom] : []),
+        ...(beforeUpload ? [handoff.job_id] : []),
+        ...(owned ? [opts.ownedBy] : []),
+      ],
     },
   ];
-  if (handoff.job_id) {
-    statements.push({
-      query: `UPDATE jobs
-                 SET state = 'cancelled', live_username = NULL, state_reason = ?,
-                     session_key_ct = NULL, session_key_iv = NULL, updated_at = ?
-               WHERE id = ? AND state = 'pending'
-                 AND EXISTS (SELECT 1 FROM handoffs WHERE id = ? AND state = 'failed')`,
-      params: [reason, nowSec, handoff.job_id, handoffId],
-    });
-  }
+  // Creation may have linked a job since the read above; use the transaction's link.
+  statements.push({
+    query: `UPDATE jobs
+               SET state = 'cancelled', live_username = NULL, state_reason = ?,
+                   session_key_ct = NULL, session_key_iv = NULL, updated_at = ?
+             WHERE state = 'pending'
+               AND id = (SELECT job_id FROM handoffs WHERE id = ? AND state = 'failed')`,
+    params: [reason, nowSec, handoffId],
+  });
   const results = await sql.batch(statements);
   return results[0].changes > 0;
 }
