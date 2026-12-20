@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 /**
  * Blob storage tests: the D1-backed store, and the limits that keep it inside
  * D1's free tier.
@@ -324,7 +326,4 @@ async function main() {
   console.log('\nALL PASSED');
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+run(main);

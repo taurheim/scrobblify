@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 /**
  * Chunk upload tests. The interesting cases are hostile: a real compression
  * bomb, a digest that does not match, a chunk swapped after validation, and a
@@ -264,7 +266,4 @@ async function main() {
   process.exit(failures === 0 ? 0 : 1);
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+run(main);

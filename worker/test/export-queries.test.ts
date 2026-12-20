@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 /**
  * A take-back reads the whole queue out of D1 in one invocation, and Workers
  * Free allows 50 queries per invocation (a batch counts each statement). The
@@ -164,7 +166,4 @@ async function main() {
   }
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+run(main);

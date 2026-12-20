@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 /**
  * Housekeeping: stalled jobs give their slot back, and finished jobs give
  * their track data back.
@@ -436,7 +438,4 @@ async function main() {
   console.log('\nALL PASSED');
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+run(main);

@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 /**
  * Tests for the stale-snapshot record.
  *
@@ -157,4 +159,4 @@ function main() {
   console.log('\nALL PASSED');
 }
 
-main();
+run(main);

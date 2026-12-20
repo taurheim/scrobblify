@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 /**
  * Store tests. These run the real schema against SQLite via `node:sqlite`, so
  * the SQL itself is exercised rather than a mock of it.
@@ -283,7 +285,4 @@ async function main() {
   process.exit(failures === 0 ? 0 : 1);
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+run(main);

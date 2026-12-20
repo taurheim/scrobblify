@@ -13,6 +13,7 @@ Deployed at `https://api.savas.ca`. Pushes to `master` that touch `worker/`,
 
 ```powershell
 npm test   # typechecks, then runs every suite against a real SQLite schema
+           # (each test file ends with run(main) from test/harness.ts; see AGENTS.md)
 ```
 
 ## Deploying

@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 import { PostHogAnalytics } from '../src/analytics';
 
 let failures = 0;
@@ -107,7 +109,4 @@ async function main() {
   process.exitCode = failures === 0 ? 0 : 1;
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+run(main);
