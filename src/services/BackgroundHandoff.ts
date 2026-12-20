@@ -658,7 +658,7 @@ export async function resolveExportedRepeats(
     cluster.forEach((e) => {
       const t = tracks[e.i];
       const bucket = bySecond.get(e.sec);
-      if (!bucket || bucket.length === 0) {
+      if (!bucket) {
         /*
           Nothing at all under this second, so the send never reached Last.fm.
           Handed back to the ordinary re-tag path: `reTagged` is what makes the
@@ -671,9 +671,18 @@ export async function resolveExportedRepeats(
         result.freed += 1;
         return;
       }
-      const hit = bucket.some((p) => normalizeForMatch(p.artist) === normalizeForMatch(t.artist)
+      /*
+        A matching play confirms one entry and is used up (#196). Two exported
+        entries can share a tuple (a real date repeats across batches, or the
+        export holds the same play twice), and Last.fm keeps one play per
+        tuple, so one play can't stand for both. An entry whose match was
+        already taken is left pinned: its second isn't empty, so it isn't
+        freed either, and repeating the tuple is harmless either way.
+      */
+      const hit = bucket.findIndex((p) => normalizeForMatch(p.artist) === normalizeForMatch(t.artist)
         && normalizeForMatch(p.track) === normalizeForMatch(t.track));
-      if (hit) {
+      if (hit >= 0) {
+        bucket.splice(hit, 1);
         settledPositions.add(e.i);
         result.settled += 1;
       } else {

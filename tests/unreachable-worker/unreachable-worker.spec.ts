@@ -1159,6 +1159,13 @@ test.describe('Home as the status page', () => {
       actions: ['Cancel'],
     },
     {
+      // Nobody is uploading to it any more, e.g. a second approval left it with no session (#182).
+      name: 'whose upload stalled',
+      job: { state: 'pending', createdAtMs: Date.now() - 10 * 60 * 1000 },
+      line: async () => 'This upload didn\'t finish. Cancel it to start again.',
+      actions: ['Cancel'],
+    },
+    {
       name: 'completed with rejections',
       job: {
         state: 'completed', scrobbled: 7997, failed: 3, completedAtMs: Date.now(),
