@@ -1,0 +1,115 @@
+name: Post-deploy checks
+
+# Checks production after every deploy and every three hours, and keeps one
+# rolling GitHub issue (label `post-deploy`) open while anything is failing.
+# See "Post-deploy checks" in AGENTS.md.
+#
+# - After CD: waits for version.json to name the deployed commit, then the HTTP
+#   smoke checks and the read-only browser tests against the live site.
+# - After the Worker deploy: the same, without waiting for a commit.
+# - A failed CI, CD or Worker run on master is itself reported.
+# - On the schedule: everything above plus PostHog telemetry for the newest
+#   build (needs the POSTHOG_API_KEY secret and POSTHOG_PROJECT_ID variable;
+#   skipped without them).
+
+on:
+  workflow_run:
+    workflows: [CI, CD, Worker]
+    types: [completed]
+    branches: [master]
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: post-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    name: Check production
+    # A green CI run is followed by CD, which triggers this again; checking now
+    # would test the previous deploy. Worker PR runs aren't deploys.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'push' &&
+       !(github.event.workflow_run.name == 'CI' && github.event.workflow_run.conclusion == 'success'))
+    # Pinned for the same reason as the E2E jobs in ci.yml.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Describe trigger
+        id: trigger
+        env:
+          EVENT: ${{ github.event_name }}
+          RUN_NAME: ${{ github.event.workflow_run.name }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_HTML: ${{ github.event.workflow_run.html_url }}
+        run: |
+          if [ "$EVENT" = workflow_run ]; then
+            echo "label=after $RUN_NAME (${HEAD_SHA:0:7}, $CONCLUSION)" >> "$GITHUB_OUTPUT"
+            if [ "$RUN_NAME" = CD ] && [ "$CONCLUSION" = success ]; then
+              echo "expect_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+            fi
+            if [ "$CONCLUSION" != success ] && [ "$CONCLUSION" != skipped ]; then
+              printf 'extra=[{"check":"%s on master succeeded","ok":false,"detail":"%s: %s"}]\n' \
+                "$RUN_NAME" "$CONCLUSION" "$RUN_HTML" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "label=$EVENT" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: HTTP smoke checks
+        continue-on-error: true
+        run: |
+          args="--out smoke.json"
+          if [ -n "${{ steps.trigger.outputs.expect_sha }}" ]; then args="$args --expect-sha ${{ steps.trigger.outputs.expect_sha }}"; fi
+          node scripts/post-deploy/smoke.mjs $args
+
+      - run: npm ci
+      - name: Browser smoke tests against the live site
+        id: browser
+        continue-on-error: true
+        run: npm run test:e2e:container -- --config=playwright.prod.config.ts
+
+      - name: PostHog telemetry
+        continue-on-error: true
+        env:
+          POSTHOG_API_KEY: ${{ secrets.POSTHOG_API_KEY }}
+          POSTHOG_PROJECT_ID: ${{ vars.POSTHOG_PROJECT_ID }}
+        run: node scripts/post-deploy/telemetry.mjs --out telemetry.json
+
+      - name: Report
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ASSIGNEE: ${{ github.repository_owner }}
+          TRIGGER: ${{ steps.trigger.outputs.label }}
+          BROWSER: ${{ steps.browser.outcome }}
+          EXTRA: ${{ steps.trigger.outputs.extra }}
+        run: |
+          browser_ok=$([ "$BROWSER" = success ] && echo true || echo false)
+          browser="{\"check\":\"browser smoke tests on the live site\",\"ok\":$browser_ok,\"detail\":\"$BROWSER (see the run's log)\"}"
+          if [ -n "$EXTRA" ]; then export EXTRA_RESULTS="[${browser},${EXTRA#[}"; else export EXTRA_RESULTS="[$browser]"; fi
+          node scripts/post-deploy/report.mjs smoke.json telemetry.json
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: post-deploy-test-results
+          path: test-results/
+          retention-days: 14

@@ -1974,6 +1974,35 @@ states with `POST /mock/worker/scrobblify/__mock/job` (`state`, and
 `markDormant` does). The mock's sign-in re-attaches to `active`, or `paused`
 when dormant from `paused`.
 
+## Post-deploy checks
+
+`.github/workflows/post-deploy.yml` checks production after every deploy and
+every three hours, so a broken release is noticed without anyone asking. While
+anything fails it keeps **one** open issue titled "Production check failing"
+(label `post-deploy`, assigned to the repo owner), comments only when the set
+of failing checks changes, and closes it once everything passes. A failed
+CI, CD or Worker run on master is reported the same way.
+
+| Step | What it checks | Source |
+| --- | --- | --- |
+| HTTP smoke | After CD, `version.json` names the deployed commit (waits up to 10 min); `index.html` and `version.json` carry `Cache-Control: no-cache` (#136); every js/css bundle in `index.html` answers 200 with its own type, not the SPA fallback; a deep link serves the app; a missing chunk 404s; the worker's `/capacity` answers and isn't overbooked | `scripts/post-deploy/smoke.mjs` |
+| Browser smoke | The live site in Chromium: Home boots the build `version.json` names (footer tooltip), an export parses on `/scrobble`, `/about` and `/recover` load their chunks, and there are no page errors. Read-only: Last.fm is the mock, PostHog is blocked, nothing signs in | `tests/prod-smoke/`, `playwright.prod.config.ts` |
+| Telemetry | The newest `build_number` against the builds before it over 14 days, once it has 25 users: share of users with any `scrobblify_error`, new or surging error `context`s, upload parse completion, `not_authenticated` stops (must stay 0), unsaved stops, stale-after-reload, `chunk_load_failed`, impossible progress counters. Worker failure events (`scrobble_library_unreadable`, `scrobble_network_error`, `background_handoff_failed`, `background_handoff_return_rejected`) over the last 6 hours against the week | `scripts/post-deploy/telemetry.mjs` |
+
+The telemetry step needs a PostHog personal API key with the `query:read`
+scope as the repo secret `POSTHOG_API_KEY` and the project id as the repo
+variable `POSTHOG_PROJECT_ID`; without them it is skipped and says so in the
+run summary. Its output goes into a **public** issue, so it reports only
+aggregate counts: never add usernames, distinct ids or raw error messages to
+it. The thresholds are deliberately loose (minimum user counts, 2–4× the
+baseline); tighten them only with data showing they miss real regressions.
+
+Run any piece locally: `node scripts/post-deploy/smoke.mjs [--expect-sha
+<sha>]`, `npx playwright test -c playwright.prod.config.ts`, and
+`DRY_RUN=1 GITHUB_TOKEN=$(gh auth token) GITHUB_REPOSITORY=taurheim/scrobblify
+node scripts/post-deploy/report.mjs <results.json>` to see what the reporter
+would post. The default Playwright config ignores `tests/prod-smoke/`.
+
 ## Linting
 
 `npm run lint` auto-fixes; `npm run lint:check` (`--no-fix`) is what CI runs, so

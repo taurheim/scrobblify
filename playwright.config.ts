@@ -6,8 +6,9 @@ const PORT = Number(process.env.PORT) || 8080;
 
 export default defineConfig({
   testDir: './tests',
-  // Needs a build with a worker URL compiled in; see its own config.
-  testIgnore: '**/unreachable-worker/**',
+  // unreachable-worker needs a build with a worker URL compiled in, and
+  // prod-smoke runs against the live site; each has its own config.
+  testIgnore: ['**/unreachable-worker/**', '**/prod-smoke/**'],
   timeout: 30000,
   use: {
     baseURL: `http://localhost:${PORT}`,
