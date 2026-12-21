@@ -7,6 +7,7 @@
  * a thin wrapper over `pg` or `better-sqlite3`. Nothing outside this file may
  * import a D1 type.
  */
+import { MAX_JOB_COMPRESSED_BYTES } from './chunks';
 
 export interface SqlResult {
   /**
@@ -302,6 +303,33 @@ export async function selectDrainableJobs(
       ORDER BY j.updated_at ASC
       LIMIT ?`,
     [nowSec, staleBefore, limit],
+  );
+}
+
+/**
+ * One job, if a take-back may drain it now: the same conditions as
+ * `selectDrainableJobs` with `includeDormant`, asked about that job alone.
+ *
+ * Picking it out of the drainable jobs a sweep would take, the eight least
+ * recently updated, refused it whenever eight others were waiting (#212), and
+ * dormant ones, which the sweep never takes, collect there for 30 days.
+ */
+export async function selectDrainableJob(
+  sql: Sql,
+  jobId: string,
+  nowSec: number,
+  staleBefore: number,
+): Promise<JobRow | null> {
+  return sql.first<JobRow>(
+    `SELECT j.* FROM jobs j
+      WHERE j.id = ?
+        AND j.state IN ${DRAINABLE_STATES_SQL}
+        AND j.locked_until < ?
+        AND EXISTS (
+          SELECT 1 FROM batches b
+           WHERE b.job_id = j.id AND b.state = 'sending' AND b.sent_at <= ?
+        )`,
+    [jobId, nowSec, staleBefore],
   );
 }
 
@@ -628,20 +656,26 @@ export async function unresolvedSeconds(
 }
 
 /**
- * How many plays this job has put on the UTC day starting at `daySec`, from
- * its own batch rows: the distinct seconds it spent there. Distinct, because a
- * retry repeats its second. Entries Last.fm refused still count, which only
- * makes the budget smaller. Only rows sent since that day began can hold one:
- * no send is stamped later than it went out.
+ * How many plays this job has put on each UTC day from `sinceDaySec` on, from
+ * its own batch rows: the distinct seconds it spent there, keyed by the day's
+ * start. Distinct, because a retry repeats its second. Entries Last.fm refused
+ * still count, which only makes the budget smaller. Only rows sent since a day
+ * began can hold one of its seconds: no send is stamped later than it went
+ * out. A day with nothing sent is absent.
  *
- * For when Last.fm refuses to say how many the day holds (error 33).
+ * For when Last.fm refuses to say how many a day holds (error 33). One query
+ * for every day a batch touches, so a batch of real dates spread over two
+ * weeks costs the tick's query budget one read rather than one per day (#211).
  */
-export async function sentOnDay(sql: Sql, jobId: string, daySec: number): Promise<number> {
+export async function sentPerDay(
+  sql: Sql,
+  jobId: string,
+  sinceDaySec: number,
+): Promise<Map<number, number>> {
   const rows = await sql.all<{ assigned_timestamps: string }>(
     'SELECT assigned_timestamps FROM batches WHERE job_id = ? AND sent_at >= ?',
-    [jobId, daySec],
+    [jobId, sinceDaySec],
   );
-  const endSec = daySec + 86400;
   const seconds = new Set<number>();
   rows.forEach((row) => {
     let parsed: any;
@@ -653,12 +687,17 @@ export async function sentOnDay(sql: Sql, jobId: string, daySec: number): Promis
     if (!Array.isArray(parsed)) { return; }
     parsed.forEach((v) => {
       const sec = v && Number(v.timestampSec);
-      if (Number.isFinite(sec) && sec >= daySec && sec < endSec) {
+      if (Number.isFinite(sec) && sec >= sinceDaySec) {
         seconds.add(sec);
       }
     });
   });
-  return seconds.size;
+  const perDay = new Map<number, number>();
+  seconds.forEach((sec) => {
+    const day = sec - (sec % 86400);
+    perDay.set(day, (perDay.get(day) ?? 0) + 1);
+  });
+  return perDay;
 }
 
 export interface Control {
@@ -768,6 +807,99 @@ export async function countCommittedSlots(sql: Sql): Promise<number> {
 }
 
 /**
+ * Compressed bytes the blob database may be committed to (#198).
+ *
+ * Slots don't bound storage on their own: a `dormant` job frees its slot but
+ * keeps its upload until it expires, so a take-back stays possible for the
+ * 30 days promised. Admission is therefore also held to this: 50 full jobs
+ * (`MAX_JOB_COMPRESSED_BYTES`) against the blob database's 500 MB, with room
+ * left for the blob rows' own overhead.
+ */
+export const BLOB_STORAGE_BUDGET_BYTES = 400_000_000;
+
+/**
+ * Bytes the blob database holds or has promised, as one SQL expression so a
+ * write can be conditioned on it in the statement that takes the storage.
+ *
+ * Every chunk row counts, whatever its job's state, until the sweep deletes
+ * it: dormant jobs' uploads included. A handoff that may still upload (only
+ * `pending_upload` can, and the two states before it lead there) holds a whole
+ * job's cap, less what its job has already uploaded, which the first sum
+ * counts. The cap rather than what the browser declares, because the cap is
+ * what `uploadChunk` actually holds an upload to.
+ */
+const COMMITTED_STORAGE_SQL = `(
+  COALESCE((SELECT SUM(compressed_bytes) FROM chunks), 0)
+  + COALESCE((SELECT SUM(MAX(0, ${MAX_JOB_COMPRESSED_BYTES} - COALESCE(
+        (SELECT SUM(c.compressed_bytes) FROM chunks c WHERE c.job_id = h.job_id), 0)))
+      FROM handoffs h
+     WHERE h.state IN ('issued', 'exchanging', 'pending_upload')), 0))`;
+
+/** True, inside SQL, while one more job's whole upload fits the blob budget. */
+export const STORAGE_AVAILABLE_SQL = `${COMMITTED_STORAGE_SQL} + ${MAX_JOB_COMPRESSED_BYTES}
+  <= ${BLOB_STORAGE_BUDGET_BYTES}`;
+
+/**
+ * Plays the main database may keep batch rows for (#215).
+ *
+ * A settled batch row keeps about 84 bytes per sent play
+ * (`compactSettledAssignment`, #159), in the main database rather than the
+ * blob one, and a job keeps its rows for as long as it keeps its upload:
+ * dormant ones included. Uploads compress to 20-30 bytes a play, so the blob
+ * budget alone would admit retained jobs whose batch rows need several times
+ * the main database's 500 MB. 3,000,000 plays is ~250 MB of settled rows,
+ * leaving the rest for the rows that hold names (unsettled batches, failures),
+ * job and handoff rows, chunk rows and the audit log. It is above 50 jobs of
+ * `MAX_TRACKS_PER_JOB` (2,100,000), so slots stay the limit until dormant jobs
+ * pile up.
+ */
+export const RETAINED_PLAYS_BUDGET = 3_000_000;
+
+/** Every state whose job may still have batch rows coming or kept. */
+const RETAINING_STATES_SQL = `('${[...SLOT_CONSUMING_STATES, 'dormant'].join("', '")}')`;
+
+/**
+ * Plays the main database holds or has promised batch rows for, as one SQL
+ * expression like `COMMITTED_STORAGE_SQL`.
+ *
+ * A job counts its whole `total_tracks` while it isn't terminal, since that is
+ * what its batch rows grow to, and after it ends until the blob sweep deletes
+ * its chunks, which removes its batch rows in the same statement
+ * (`deleteJobBlobs`). Jobs are found through the state index and the chunk
+ * table, never by scanning every job row, which are kept for good. A handoff
+ * that hasn't produced a job holds its declared `track_count`, which finalize
+ * holds the upload to exactly; once it has a job, the job counts instead.
+ */
+const COMMITTED_PLAYS_SQL = `(
+  COALESCE((SELECT SUM(total_tracks) FROM jobs
+     WHERE id IN (SELECT id FROM jobs WHERE state IN ${RETAINING_STATES_SQL}
+                  UNION SELECT job_id FROM chunks)), 0)
+  + COALESCE((SELECT SUM(track_count) FROM handoffs
+      WHERE state IN ('issued', 'exchanging', 'pending_upload', 'finalizing')
+        AND job_id IS NULL), 0))`;
+
+/**
+ * What admission has left, for the capacity probe. Advisory: `reserveSlot`
+ * checks the same expressions in the statement that takes the room.
+ */
+export async function admissionRoom(sql: Sql): Promise<{
+  slotsUsed: number;
+  storageAvailable: boolean;
+  playsLeft: number;
+}> {
+  const row = await sql.first<{ slots: number; storage: number; plays: number }>(
+    `SELECT ${COMMITTED_SLOTS_SQL} AS slots,
+            (${STORAGE_AVAILABLE_SQL}) AS storage,
+            ${COMMITTED_PLAYS_SQL} AS plays`,
+  );
+  return {
+    slotsUsed: row ? Number(row.slots) : 0,
+    storageAvailable: Boolean(row && Number(row.storage)),
+    playsLeft: Math.max(0, RETAINED_PLAYS_BUDGET - (row ? Number(row.plays) : 0)),
+  };
+}
+
+/**
  * Reserves a slot by inserting the handoff row.
  *
  * Reserved at preflight rather than at activation so capacity cannot fill
@@ -821,18 +953,25 @@ export async function reserveSlot(
     }
   }
 
-  const used = await countCommittedSlots(sql);
-  if (used >= maxConcurrent) {
-    return { ok: false, reason: 'at_capacity' };
-  }
-
+  /*
+    Capacity is checked in the insert itself: a count read first and an insert
+    made second let two accounts' preflights both see the last free slot and
+    both take it (#199). The same goes for blob storage (#198) and the main
+    database's batch rows (#215), which dormant jobs keep holding after their
+    slot is free. No row inserted means the service is full, and the user is
+    told so the same way: it can't take another job until something ends.
+  */
+  let inserted: SqlResult;
   try {
-    await sql.run(
+    inserted = await sql.run(
       `INSERT INTO handoffs (
          id, state, username, live_username, payload_digest, track_count,
          chunk_count, declared_bytes, algorithm_version, exchange_attempts,
          import_id, created_at, updated_at, expires_at
-       ) VALUES (?, 'issued', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+       ) SELECT ?, 'issued', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?
+          WHERE ${COMMITTED_SLOTS_SQL} < ?
+            AND ${STORAGE_AVAILABLE_SQL}
+            AND ${COMMITTED_PLAYS_SQL} + ? <= ${RETAINED_PLAYS_BUDGET}`,
       [
         handoff.id,
         handoff.username,
@@ -846,12 +985,17 @@ export async function reserveSlot(
         nowSec,
         nowSec,
         nowSec + ttlSeconds,
+        maxConcurrent,
+        handoff.trackCount,
       ],
     );
   } catch (e) {
     // The unique index on live_username is the real arbiter; the count above is
     // only an early out. A tab that loses this race gets the same answer.
     return { ok: false, reason: 'already_live' };
+  }
+  if (inserted.changes === 0) {
+    return { ok: false, reason: 'at_capacity' };
   }
   return { ok: true };
 }

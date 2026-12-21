@@ -30,16 +30,18 @@ import {
   renewLease,
   selectDueJobs,
   selectDrainableJobs,
+  selectDrainableJob,
   acquireJobForDrain,
   readControl,
   canRun,
   tripBreaker,
   haltGlobally,
   unresolvedSeconds,
-  sentOnDay,
+  sentPerDay,
   REPEATABLE_WINDOW_SECONDS,
 } from './store';
 import { BlobStore, JobTrack, readChunkFor } from './chunks';
+import { MAX_KEYS_PER_READ } from './blobs';
 import { LastFmClient } from './lastfm';
 import { decryptCredential, randomId } from './crypto';
 import {
@@ -68,7 +70,7 @@ import {
   nextUtcDayStartSec,
   utcDayStartSec,
 } from '../../src/shared/lastfm/dailyCap';
-import { ALGORITHM_VERSION } from './handoff';
+import { ALGORITHM_VERSION, HANDOFF_REAP_QUERIES, reapExpiredHandoffs } from './handoff';
 import { WorkerAnalytics } from './analytics';
 
 /**
@@ -88,6 +90,127 @@ export const MAX_JOBS_PER_TICK = 8;
  * first job drains the whole tick, so each gets a slice.
  */
 export const MAX_BATCHES_PER_JOB_PER_TICK = 4;
+
+/**
+ * D1 queries one cron invocation may spend, main database and blob database
+ * together, the handoff reaper included.
+ *
+ * Workers Free allows 50 per invocation; two are kept spare. Counted as D1
+ * counts them: each `all`/`first`/`run` is one query and a `batch` is one
+ * however many statements it holds
+ * (https://developers.cloudflare.com/d1/platform/limits/), which is what
+ * `D1Sql` and `SqlBlobs` issue. Eight due jobs used to take whatever they
+ * needed, about 32 queries each for four ordinary batches, and the reaper ran
+ * before them unbounded and uncounted (#211), so a busy tick died partway,
+ * possibly after a send whose outcome it could no longer record.
+ *
+ * So no work starts unless its worst case fits, with each phase's exits
+ * reserved alongside it; see `QueryBudget` and the costs below. A job that
+ * doesn't fit keeps its place: one never acquired, or one deferred between
+ * phases, keeps its `last_run_at` and is first in line next tick. Each cost
+ * fits a tick on its own, so a job at the front always progresses.
+ */
+export const TICK_QUERY_BUDGET = 48;
+
+/**
+ * Expired handoffs reaped before any job runs, so a backlog of them can't
+ * starve the jobs and the jobs can't starve it. More are reaped after the
+ * jobs if queries are left; the rest wait for the next tick, oldest first.
+ */
+export const MAX_REAPS_BEFORE_JOBS = 5;
+
+/*
+  Worst-case queries of each part of a tick, exits included. Raising a phase's
+  cost without raising these lets a tick overrun the invocation again;
+  `test/scheduler.test.ts` runs the worst cases against counting D1 adapters.
+  A new phase gets a cost of its own here, a `budget.require` where it starts,
+  and its share of `JOB_ADMISSION_QUERIES` if every job passes through it.
+*/
+/** Leaving a job: a throw's audit and backoff, a global stop's two writes, or a deferral's release. */
+const JOB_EXIT_QUERIES = 2;
+/** Acquire, then the selects of reconcile and of the in-flight check. */
+const JOB_PREFIX_QUERIES = 3;
+/**
+ * One batch left in flight: its commit and audit, a refused read's abandonment
+ * and audit (error 33), or a revoked key's parking and audit.
+ */
+const RECONCILE_BATCH_QUERIES = 2;
+/** The in-flight check and its wait or failure. */
+const IN_FLIGHT_CHECK_QUERIES = 2;
+/**
+ * One batch at its worst: the state check, chunk row and blob, repeatable
+ * seconds, this job's own sends while Last.fm refuses reads (one read covers
+ * every day the batch touches, see `usedOnDay`), the mapping, the commit and
+ * its two audits, and after it the reason clear, the probe's audit and update,
+ * and the lease renewal. Every other path (a day-full failure, a stop, a
+ * failed send) costs less.
+ */
+const SEND_QUERIES = 13;
+/** Completion and its audit, or the release. */
+const FINISH_QUERIES = 2;
+const JOB_ADMISSION_QUERIES = JOB_PREFIX_QUERIES + SEND_QUERIES + FINISH_QUERIES;
+/** Acquire, reconcile select and one batch; the release is `DRAIN_EXIT_QUERIES`. */
+const DRAIN_ADMISSION_QUERIES = 2 + RECONCILE_BATCH_QUERIES;
+/** The release every drain ends with. */
+const DRAIN_EXIT_QUERIES = 1;
+
+/** Thrown at a phase boundary when the phase's worst case no longer fits. */
+class BudgetDeferred extends Error {
+  constructor() {
+    super('query budget spent; deferred to the next tick');
+  }
+}
+
+/**
+ * Queries spent so far this invocation, and how many are held back for exits
+ * that must still be able to run.
+ */
+class QueryBudget {
+  public used = 0;
+
+  public reserved = 0;
+
+  constructor(public readonly limit: number) {}
+
+  has(n: number): boolean {
+    return this.limit - this.used - this.reserved >= n;
+  }
+
+  require(n: number): void {
+    if (!this.has(n)) {
+      throw new BudgetDeferred();
+    }
+  }
+}
+
+/**
+ * The same stores, counting what they spend against the budget, as `D1Sql`
+ * and `SqlBlobs` issue it: a batch is one query, a blob read one per
+ * `MAX_KEYS_PER_READ` keys, a blob delete one batch.
+ */
+function metered(env: SchedulerEnv, budget: QueryBudget): SchedulerEnv {
+  const { sql, blobs } = env;
+  /* eslint-disable no-param-reassign */
+  return {
+    ...env,
+    sql: {
+      all: <T>(q: string, p?: unknown[]) => { budget.used += 1; return sql.all<T>(q, p); },
+      first: <T>(q: string, p?: unknown[]) => { budget.used += 1; return sql.first<T>(q, p); },
+      run: (q: string, p?: unknown[]) => { budget.used += 1; return sql.run(q, p); },
+      batch: (s: { query: string; params?: unknown[] }[]) => { budget.used += 1; return sql.batch(s); },
+    },
+    blobs: {
+      put: (k: string, v: ArrayBuffer | Uint8Array) => { budget.used += 1; return blobs.put(k, v); },
+      get: (k: string) => { budget.used += 1; return blobs.get(k); },
+      getMany: (keys: string[]) => {
+        budget.used += Math.ceil(keys.length / MAX_KEYS_PER_READ);
+        return blobs.getMany(keys);
+      },
+      delete: (keys: string[]) => { budget.used += keys.length > 0 ? 1 : 0; return blobs.delete(keys); },
+    },
+  };
+  /* eslint-enable no-param-reassign */
+}
 
 /** Consecutive failures before a job is parked for a human. */
 export const MAX_CONSECUTIVE_FAILURES = 10;
@@ -181,6 +304,26 @@ export interface TickReport {
   scrobbled: number;
   failed: number;
   errors: string[];
+  /** D1 queries the tick spent, counted as `TICK_QUERY_BUDGET` is. */
+  queries: number;
+  /** Jobs left for the next tick because their worst case no longer fit. */
+  deferred: number;
+  /** Expired handoffs reaped. */
+  reaped: number;
+}
+
+function emptyReport(): TickReport {
+  return {
+    jobsConsidered: 0,
+    jobsRun: 0,
+    batchesSent: 0,
+    scrobbled: 0,
+    failed: 0,
+    errors: [],
+    queries: 0,
+    deferred: 0,
+    reaped: 0,
+  };
 }
 
 type EntryState = 'accepted' | 'failed' | 'capped' | 'unknown' | 'bad_timestamp';
@@ -402,6 +545,7 @@ async function reconcile(
   lease: JobLease,
   sessionKey: string,
   nowSec: number,
+  budget: QueryBudget,
 ): Promise<void> {
   const stale = await env.sql.all<any>(
     `SELECT * FROM batches
@@ -415,6 +559,8 @@ async function reconcile(
   }
 
   for (const batch of stale) {
+    // Between batches the job is consistent, so the rest can wait a tick.
+    budget.require(RECONCILE_BATCH_QUERIES);
     const assigned: AssignedTrack[] = JSON.parse(batch.assigned_timestamps);
     const window = reconciliationWindow(assigned.map((a) => a.timestampSec));
     if (!window) {
@@ -425,10 +571,11 @@ async function reconcile(
     }
 
     let seen: { artist: string; track: string; timestampSec: number }[] = [];
+    let complete = true;
     let lookupFailed = false;
     try {
       // eslint-disable-next-line no-await-in-loop
-      seen = await fetchWindow(env, lease.job.username, window, sessionKey);
+      ({ rows: seen, complete } = await fetchWindow(env, lease.job.username, window, sessionKey));
     } catch (e) {
       /*
         A revoked key is not an inconclusive lookup, and must not be retried
@@ -477,6 +624,15 @@ async function reconcile(
       continue;
     }
 
+    /*
+      A play missing from the read is never taken as absent, only as unknown,
+      and that matters most when the read was cut short: three full pages, or
+      a page boundary inside a second (`complete` false), can hide the batch's
+      oldest entries while later ones are found (#195). The cursor then stops
+      at the first unknown, and every entry from there on, found or not, keeps
+      the second it was sent with (see `commitBatch`), so sending them again
+      repeats tuples Last.fm deduplicates rather than minting new ones.
+    */
     const outcomes = matchOutcomes(assigned, seen);
     const advance = terminalPrefixLength(outcomes);
     const committed = outcomes.slice(0, advance);
@@ -502,6 +658,7 @@ async function reconcile(
       batch: batch.id,
       recovered: accepted,
       unresolved: outcomes.length - accepted,
+      ...(complete ? {} : { truncated: true }),
     }, nowSec);
   }
 }
@@ -514,20 +671,26 @@ async function reconcile(
  * most of the 13-day window, and an active listener has far more than 200
  * scrobbles in that span — so a single page silently omits exactly the entries
  * we are trying to confirm, and every unconfirmed entry gets re-sent.
+ *
+ * `complete` is false when the read may have left plays out: the page limit
+ * was reached, or a full page ended inside the window, where the exclusive
+ * `to` of the next page skips any other plays at that page's oldest second.
  */
 async function fetchWindow(
   env: SchedulerEnv,
   username: string,
   window: { fromSec: number; toSec: number },
   sessionKey: string,
-): Promise<{ artist: string; track: string; timestampSec: number }[]> {
+): Promise<{ rows: { artist: string; track: string; timestampSec: number }[]; complete: boolean }> {
   const all: { artist: string; track: string; timestampSec: number }[] = [];
   let to = window.toSec;
+  let complete = false;
   for (let page = 0; page < MAX_RECONCILE_PAGES; page += 1) {
     // eslint-disable-next-line no-await-in-loop
     const rows = await env.lastfm.getRecentTracks(username, window.fromSec, to, sessionKey);
     all.push(...rows);
     if (rows.length < 200) {
+      complete = true;
       break;
     }
     // Walk backwards through the window. `to` is exclusive, so using the oldest
@@ -538,7 +701,7 @@ async function fetchWindow(
     }
     to = oldest;
   }
-  return all;
+  return { rows: all, complete };
 }
 
 /**
@@ -649,6 +812,18 @@ async function commitBatch(
   prelude: { query: string; params?: unknown[] }[] = [],
 ): Promise<void> {
   const newCursor = c.startIndex + c.advance;
+  /*
+    An entry Last.fm stored but the cursor did not pass is recorded `unknown`,
+    not `accepted` (#195). It stays after the cursor and will be sent again,
+    and only `unknown` entries keep their second (and their names) for
+    `unresolvedSeconds` to repeat. Recorded as `accepted`, it lost its second,
+    and the next send gave it a fresh one beside the play already stored: a
+    duplicate. That happens when an earlier entry is unresolved, as when a
+    reconciliation read cut short hides it.
+  */
+  const storedOutcomes = c.outcomes.map((o, n) => (
+    n >= c.advance && o.s === 'accepted' ? { ...o, s: 'unknown' as EntryState } : o
+  ));
   const statements: { query: string; params?: unknown[] }[] = [
     {
       query: `UPDATE batches
@@ -657,8 +832,8 @@ async function commitBatch(
                WHERE id = ? AND state = 'sending' AND ${FENCE_PREDICATE}`,
       params: [
         c.batchState,
-        JSON.stringify(c.outcomes),
-        JSON.stringify(compactSettledAssignment(c.assigned, c.outcomes)),
+        JSON.stringify(storedOutcomes),
+        JSON.stringify(compactSettledAssignment(c.assigned, storedOutcomes)),
         c.acceptedInBatch,
         c.ignoredInBatch,
         nowSec,
@@ -716,44 +891,77 @@ interface BatchResult {
   global?: { kind: 'breaker' | 'halt'; reason: string };
 }
 
+/** What a run knows about the UTC days it sends to. */
+interface DayUsage {
+  /**
+   * Per day: what Last.fm has stored, read once per run, plus what this run
+   * has sent there since, so later batches in the same tick see their
+   * predecessors without asking again.
+   */
+  used: Map<number, number>;
+  /**
+   * Set once Last.fm refuses reads (error 33): this job's own sends per day,
+   * from `sinceSec` on, read in one query.
+   */
+  blind: { sinceSec: number; sent: Map<number, number> } | null;
+  /** The earliest day the batch being planned touches; see `usedOnDay`. */
+  earliestDaySec: number;
+}
+
+function newDayUsage(): DayUsage {
+  return { used: new Map(), blind: null, earliestDaySec: Infinity };
+}
+
 /**
- * Scrobbles on one UTC day: what Last.fm has stored, read once per run, plus
- * what this run has sent there since, so later batches in the same tick see
- * their predecessors without asking again.
+ * Scrobbles on one UTC day, as far as the daily cap is concerned.
  */
 async function usedOnDay(
   env: SchedulerEnv,
   job: JobRow,
   sessionKey: string,
   daySec: number,
-  dayUsage: Map<number, number>,
+  usage: DayUsage,
 ): Promise<number> {
-  const known = dayUsage.get(daySec);
+  const known = usage.used.get(daySec);
   if (known !== undefined) {
     return known;
   }
-  let stored: number;
-  try {
-    stored = await env.lastfm.countScrobbles(
-      job.username,
-      daySec,
-      nextUtcDayStartSec(daySec) - 1,
-      sessionKey,
-    );
-  } catch (error) {
-    /*
-      Error 33: the API key's owner has no Last.fm Pro, so every read is
-      refused while scrobbling still works and what is sent lands (checked
-      against users' libraries on 2026-12-02). Waiting would never end, so the
-      day is budgeted from this job's own sends, with the wider blind margin
-      for the user's own listening, which nothing can see.
-    */
-    if (!isProRequiredError(error)) {
-      throw error;
+  let stored: number | undefined;
+  if (!usage.blind) {
+    try {
+      stored = await env.lastfm.countScrobbles(
+        job.username,
+        daySec,
+        nextUtcDayStartSec(daySec) - 1,
+        sessionKey,
+      );
+    } catch (error) {
+      /*
+        Error 33: the API key's owner has no Last.fm Pro, so every read is
+        refused while scrobbling still works and what is sent lands (checked
+        against users' libraries on 2026-12-02). Waiting would never end, so
+        the day is budgeted from this job's own sends, with the wider blind
+        margin for the user's own listening, which nothing can see.
+      */
+      if (!isProRequiredError(error)) {
+        throw error;
+      }
     }
-    stored = blindUsage(await sentOnDay(env.sql, job.id, daySec));
   }
-  dayUsage.set(daySec, stored);
+  if (stored === undefined) {
+    /*
+      Read once for every day the batch touches, and not asked of Last.fm
+      again this run. A batch of real dates can touch every day of the last
+      two weeks, and a query per day would overrun the tick's query budget.
+    */
+    if (!usage.blind || daySec < usage.blind.sinceSec) {
+      const sinceSec = Math.min(daySec, usage.earliestDaySec);
+      // eslint-disable-next-line no-param-reassign
+      usage.blind = { sinceSec, sent: await sentPerDay(env.sql, job.id, sinceSec) };
+    }
+    stored = blindUsage(usage.blind.sent.get(daySec) ?? 0);
+  }
+  usage.used.set(daySec, stored);
   return stored;
 }
 
@@ -788,9 +996,14 @@ async function planAgainstDailyCap(
   sessionKey: string,
   candidates: AssignedTrack[],
   repeats: boolean[],
-  dayUsage: Map<number, number>,
+  dayUsage: DayUsage,
   nowSec: number,
 ): Promise<CapPlan> {
+  // eslint-disable-next-line no-param-reassign
+  dayUsage.earliestDaySec = Math.min(
+    utcDayStartSec(nowSec),
+    ...candidates.map((c) => utcDayStartSec(c.timestampSec)),
+  );
   let failing = 0;
   while (failing < candidates.length
     && !repeats[failing]
@@ -814,7 +1027,7 @@ async function planAgainstDailyCap(
     if (!repeats[fits] && importBudget(used) <= 0) {
       break;
     }
-    dayUsage.set(daySec, used + 1);
+    dayUsage.used.set(daySec, used + 1);
     fits += 1;
   }
   if (fits > 0) {
@@ -931,7 +1144,7 @@ async function sendBatch(
   startIndex: number,
   nowSec: number,
   lineage: RunLineage,
-  dayUsage: Map<number, number>,
+  dayUsage: DayUsage,
 ): Promise<BatchResult> {
   const job = lease.job;
   const assignment = assignTimestamps(
@@ -1230,12 +1443,15 @@ interface JobOutcome {
   scrobbled: number;
   failed: number;
   global?: { kind: 'breaker' | 'halt'; reason: string };
+  /** Left for the next tick at a phase boundary; see `TICK_QUERY_BUDGET`. */
+  deferred?: boolean;
 }
 
 async function runJob(
   env: SchedulerEnv,
   job: JobRow,
   nowSec: number,
+  budget: QueryBudget,
 ): Promise<JobOutcome | null> {
   // Acquisition uses wall time rather than the tick's frozen `nowSec`. Jobs
   // later in the tick are claimed minutes after it started, and a lease
@@ -1248,7 +1464,27 @@ async function runJob(
     // Losing this race costs one job, not the tick.
     return null;
   }
+  try {
+    return await runLeasedJob(env, lease, nowSec, budget);
+  } catch (error) {
+    if (!(error instanceof BudgetDeferred)) {
+      throw error;
+    }
+    // Released without touching `last_run_at` or `next_eligible_at`, so it is
+    // still due and first in line: deferring is not a turn.
+    await fencedJobUpdate(env.sql, lease, 'locked_until = 0, updated_at = ?', [nowSec]);
+    return {
+      batchesSent: 0, scrobbled: 0, failed: 0, deferred: true,
+    };
+  }
+}
 
+async function runLeasedJob(
+  env: SchedulerEnv,
+  lease: JobLease,
+  nowSec: number,
+  budget: QueryBudget,
+): Promise<JobOutcome> {
   const empty: JobOutcome = { batchesSent: 0, scrobbled: 0, failed: 0 };
   const lineage: RunLineage = {
     previouslyScrobbled: lease.job.scrobbled_count,
@@ -1308,7 +1544,7 @@ async function runJob(
   }
 
   try {
-    await reconcile(env, lease, sessionKey, nowSec);
+    await reconcile(env, lease, sessionKey, nowSec, budget);
   } catch (error) {
     if (!isInvalidSessionKeyError(error)) {
       throw error;
@@ -1345,6 +1581,7 @@ async function runJob(
     A pinned entry would survive that, because it repeats its second exactly.
     The other forty-nine would not.
   */
+  budget.require(IN_FLIGHT_CHECK_QUERIES);
   const unresolved = await env.sql.first<{ n: number; oldest: number }>(
     `SELECT COUNT(*) AS n, MIN(sent_at) AS oldest FROM batches
       WHERE job_id = ? AND state = 'sending'`,
@@ -1387,6 +1624,8 @@ async function runJob(
     return empty;
   }
 
+  // Before announcing a run: a job deferred here has done nothing to report.
+  budget.require(lease.job.cursor < lease.job.total_tracks ? SEND_QUERIES + FINISH_QUERIES : FINISH_QUERIES);
   await capture(
     env,
     lease.job,
@@ -1397,13 +1636,18 @@ async function runJob(
   let batchesSent = 0;
   let scrobbled = 0;
   let failed = 0;
-  const budget = lease.job.probing ? 1 : MAX_BATCHES_PER_JOB_PER_TICK;
+  const maxBatches = lease.job.probing ? 1 : MAX_BATCHES_PER_JOB_PER_TICK;
   const batchSize = lease.job.probing ? PROBE_BATCH_SIZE : MAX_SCROBBLES_PER_BATCH;
   // Per UTC day, what Last.fm holds plus what this run has sent there.
-  const dayUsage = new Map<number, number>();
+  const dayUsage = newDayUsage();
 
-  for (let n = 0; n < budget; n += 1) {
+  for (let n = 0; n < maxBatches; n += 1) {
     if (lease.job.cursor >= lease.job.total_tracks) {
+      break;
+    }
+    // A batch starts only if its commit is sure to fit: a send whose outcome
+    // can't be recorded is left for reconciliation to guess at.
+    if (n > 0 && !budget.has(SEND_QUERIES + FINISH_QUERIES)) {
       break;
     }
 
@@ -1682,29 +1926,95 @@ async function releaseFailedJob(
 }
 
 /**
- * One cron tick.
+ * One cron tick: expired handoffs reaped, due jobs run and parked jobs
+ * drained, all within `TICK_QUERY_BUDGET`.
  */
 export async function runTick(env: SchedulerEnv, nowSec: number): Promise<TickReport> {
-  const report: TickReport = {
-    jobsConsidered: 0, jobsRun: 0, batchesSent: 0, scrobbled: 0, failed: 0, errors: [],
-  };
+  const report = emptyReport();
+  const budget = new QueryBudget(TICK_QUERY_BUDGET);
+  const tickEnv = metered(env, budget);
+  try {
+    /*
+      Reaping first: an abandoned handoff holds both a concurrency slot and a
+      permanent write credential, and neither should outlive the tab that
+      created it. Even while halted, since it never talks to Last.fm.
+    */
+    report.reaped += await reapHandoffs(tickEnv, nowSec, MAX_REAPS_BEFORE_JOBS, report);
+    await runBudgetedTick(tickEnv, nowSec, report, budget);
+    if (report.reaped === MAX_REAPS_BEFORE_JOBS) {
+      // There may be more: spend what the jobs left on them.
+      budget.reserved = 0;
+      const more = Math.floor((budget.limit - budget.used - 1) / HANDOFF_REAP_QUERIES);
+      if (more > 0) {
+        report.reaped += await reapHandoffs(tickEnv, nowSec, more, report);
+      }
+    }
+  } finally {
+    report.queries = budget.used;
+    if (budget.used > budget.limit) {
+      // A cost above is too low. Said in the log, since the tick survived it.
+      report.errors.push(`query budget exceeded: ${budget.used} of ${budget.limit}`);
+    }
+  }
+  return report;
+}
 
+async function reapHandoffs(
+  env: SchedulerEnv,
+  nowSec: number,
+  limit: number,
+  report: TickReport,
+): Promise<number> {
+  try {
+    return await reapExpiredHandoffs(env.sql, nowSec, limit);
+  } catch (error) {
+    // Each handoff is failed in one batch, so none is left half-reaped, and
+    // the jobs still get their turn.
+    report.errors.push(`reap: ${error instanceof Error ? error.message : String(error)}`);
+    return 0;
+  }
+}
+
+async function runBudgetedTick(
+  env: SchedulerEnv,
+  nowSec: number,
+  report: TickReport,
+  budget: QueryBudget,
+): Promise<void> {
   const control = await readControl(env.sql);
   if (!canRun(control, nowSec)) {
+    // eslint-disable-next-line no-param-reassign
     report.skipped = control.halted
       ? `halted: ${control.halted_reason ?? 'unknown'}`
       : (control.paused ? `paused: ${control.paused_reason ?? 'unknown'}` : 'circuit breaker open');
-    return report;
+    return;
   }
 
+  await revertLapsedExportClaims(env, nowSec);
+  // Selected first so a drain can be held back for: otherwise a busy tick
+  // spends everything on active jobs, every tick, and parked jobs never drain.
+  const drainable = await selectDrainableJobs(
+    env.sql, nowSec, nowSec - RECONCILE_GRACE_SECONDS, MAX_JOBS_PER_TICK,
+  );
+  const drainReserve = drainable.length > 0 ? DRAIN_ADMISSION_QUERIES + DRAIN_EXIT_QUERIES : 0;
   const due = await selectDueJobs(env.sql, nowSec, MAX_JOBS_PER_TICK);
+  // eslint-disable-next-line no-param-reassign
   report.jobsConsidered = due.length;
 
-  for (const job of due) {
+  for (let i = 0; i < due.length; i += 1) {
+    const job = due[i];
+    // eslint-disable-next-line no-param-reassign
+    budget.reserved = drainReserve + JOB_EXIT_QUERIES;
+    if (!budget.has(JOB_ADMISSION_QUERIES)) {
+      // Never acquired, so they keep their place at the front.
+      // eslint-disable-next-line no-param-reassign
+      report.deferred += due.length - i;
+      break;
+    }
     let outcome: JobOutcome | null = null;
     try {
       // eslint-disable-next-line no-await-in-loop
-      outcome = await runJob(env, job, nowSec);
+      outcome = await runJob(env, job, nowSec, budget);
     } catch (error) {
       if (error instanceof FencedError) {
         // Superseded. Abandoning is the correct response — retrying is exactly
@@ -1737,10 +2047,18 @@ export async function runTick(env: SchedulerEnv, nowSec: number): Promise<TickRe
       // eslint-disable-next-line no-continue
       continue;
     }
+    if (outcome.deferred) {
+      // eslint-disable-next-line no-param-reassign
+      report.deferred += 1;
+      // eslint-disable-next-line no-continue
+      continue;
+    }
+    /* eslint-disable no-param-reassign */
     report.jobsRun += 1;
     report.batchesSent += outcome.batchesSent;
     report.scrobbled += outcome.scrobbled;
     report.failed += outcome.failed;
+    /* eslint-enable no-param-reassign */
 
     if (outcome.global) {
       if (outcome.global.kind === 'halt') {
@@ -1762,50 +2080,35 @@ export async function runTick(env: SchedulerEnv, nowSec: number): Promise<TickRe
           backoff,
         }, nowSec);
       }
+      // eslint-disable-next-line no-param-reassign
       report.skipped = `stopped early: ${outcome.global.kind}`;
       // Returned rather than broken out of. A halt or a tripped breaker is a
       // statement about Last.fm or the API key, and draining also talks to
       // Last.fm — reconciling now would keep issuing exactly the requests the
       // stop condition exists to prevent.
-      return report;
+      return;
     }
   }
 
-  await drainPausedJobs(env, nowSec, report);
-
-  return report;
+  // eslint-disable-next-line no-param-reassign
+  budget.reserved = 0;
+  await drainPausedJobs(env, nowSec, report, budget, drainable);
 }
 
 /**
- * Settles batches left in flight on jobs the user has since paused.
+ * Reverts abandoned take-backs.
  *
- * Pausing stops new sends but cannot un-send a batch whose response was lost.
- * Those sit in `sending` until reconciliation decides their fate — and the
- * normal path can never do it, because both `selectDueJobs` and `acquireJob`
- * require `active`. Without this pass a paused job with one lost response
- * would refuse to export forever, which is the escape hatch the whole feature
- * promises.
+ * `exporting` is deliberately neither schedulable nor resumable, so a client
+ * that closed its tab midway would otherwise park the job permanently. The
+ * claim deadline lives in `locked_until`, so a lapsed one is exactly a lapsed
+ * lease.
  *
- * Nothing is ever *sent* here. The pass only asks Last.fm what it already has.
+ * It reverts to whatever it was claimed from. Sending it to `paused`
+ * unconditionally would clear a `needs_attention` or `needs_reauth` the user
+ * still has to act on, turning a job that is waiting for them into one that
+ * merely looks idle.
  */
-async function drainPausedJobs(
-  env: SchedulerEnv,
-  nowSec: number,
-  report: TickReport,
-): Promise<void> {
-  /*
-    An abandoned take-back reverts first.
-
-    `exporting` is deliberately neither schedulable nor resumable, so a client
-    that closed its tab midway would otherwise park the job permanently. The
-    claim deadline lives in `locked_until`, so a lapsed one is exactly a
-    lapsed lease.
-
-    It reverts to whatever it was claimed from. Sending it to `paused`
-    unconditionally would clear a `needs_attention` or `needs_reauth` the user
-    still has to act on, turning a job that is waiting for them into one that
-    merely looks idle.
-  */
+async function revertLapsedExportClaims(env: SchedulerEnv, nowSec: number): Promise<void> {
   const reverted = await env.sql.all<{ id: string }>(
     `UPDATE jobs
         SET state = CASE
@@ -1826,14 +2129,39 @@ async function drainPausedJobs(
     // trigger rewrites, so it would report every job twice.
     await audit(env.sql, null, null, 'export_claim_expired', { jobs: reverted.length }, nowSec);
   }
+}
 
-  const drainable = await selectDrainableJobs(
-    env.sql, nowSec, nowSec - RECONCILE_GRACE_SECONDS, MAX_JOBS_PER_TICK,
-  );
-
+/**
+ * Settles batches left in flight on jobs the user has since paused.
+ *
+ * Pausing stops new sends but cannot un-send a batch whose response was lost.
+ * Those sit in `sending` until reconciliation decides their fate — and the
+ * normal path can never do it, because both `selectDueJobs` and `acquireJob`
+ * require `active`. Without this pass a paused job with one lost response
+ * would refuse to export forever, which is the escape hatch the whole feature
+ * promises.
+ *
+ * Nothing is ever *sent* here. The pass only asks Last.fm what it already has.
+ *
+ * At least one drain always fits, because the tick held its cost back from
+ * the active jobs. The rest wait: a drain's release moves the job behind the
+ * others (`updated_at`), and one never reached keeps its place.
+ */
+async function drainPausedJobs(
+  env: SchedulerEnv,
+  nowSec: number,
+  report: TickReport,
+  budget: QueryBudget,
+  drainable: JobRow[],
+): Promise<void> {
   for (const job of drainable) {
+    // eslint-disable-next-line no-param-reassign
+    budget.reserved = DRAIN_EXIT_QUERIES;
+    if (!budget.has(DRAIN_ADMISSION_QUERIES)) {
+      break;
+    }
     // eslint-disable-next-line no-await-in-loop
-    await drainOneJob(env, job.id, nowSec, report, false);
+    await drainOneJob(env, job.id, nowSec, report, false, budget);
   }
 }
 
@@ -1854,25 +2182,26 @@ export async function drainJobOnDemand(
   jobId: string,
   nowSec: number,
 ): Promise<void> {
-  const report: TickReport = {
-    jobsConsidered: 0, jobsRun: 0, batchesSent: 0, scrobbled: 0, failed: 0, errors: [],
-  };
+  const report = emptyReport();
   const control = await readControl(env.sql);
   if (control.halted || control.paused || control.breaker_open_until > nowSec) {
     // Reconciling talks to Last.fm, which is precisely what a halt or a
     // tripped breaker exists to stop.
     return;
   }
-  const eligible = await selectDrainableJobs(
-    env.sql, nowSec, nowSec - RECONCILE_GRACE_SECONDS, MAX_JOBS_PER_TICK, true,
+  // Asked about this job alone, however many others are waiting (#212).
+  const eligible = await selectDrainableJob(
+    env.sql, jobId, nowSec, nowSec - RECONCILE_GRACE_SECONDS,
   );
-  if (!eligible.some((j) => j.id === jobId)) {
+  if (!eligible) {
     // Too new to reconcile safely, already settled, or not drainable at all.
     // The grace period is not negotiable: a batch whose response is merely
     // slow must not be reconciled out from under itself.
     return;
   }
-  await drainOneJob(env, jobId, nowSec, report, true);
+  // A take-back's request, not a tick: it reconciles at most
+  // `MAX_RECONCILES_PER_TICK` batches, so its queries are bounded anyway.
+  await drainOneJob(env, jobId, nowSec, report, true, new QueryBudget(Infinity));
 }
 
 async function drainOneJob(
@@ -1891,6 +2220,7 @@ async function drainOneJob(
     hands those tracks straight back to the send loop.
   */
   userRequested: boolean,
+  budget: QueryBudget,
 ): Promise<void> {
   const lease = await acquireJobForDrain(
     env.sql, jobId, Math.floor(Date.now() / 1000), LEASE_SECONDS,
@@ -1923,7 +2253,7 @@ async function drainOneJob(
       );
       if (sessionKey) {
         try {
-          await reconcile(env, lease, sessionKey, nowSec);
+          await reconcile(env, lease, sessionKey, nowSec, budget);
         } catch (error) {
           if (!isInvalidSessionKeyError(error)) {
             throw error;
@@ -1953,7 +2283,11 @@ async function drainOneJob(
       }
     }
   } catch (error) {
-    if (!(error instanceof FencedError)) {
+    if (error instanceof BudgetDeferred) {
+      // The remaining batches wait for a later tick; the settled ones stay settled.
+      // eslint-disable-next-line no-param-reassign
+      report.deferred += 1;
+    } else if (!(error instanceof FencedError)) {
       report.errors.push(`drain ${jobId}: ${(error as Error).message}`);
     }
   }
