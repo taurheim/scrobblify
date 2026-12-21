@@ -77,6 +77,24 @@
       </p>
     </template>
 
+    <!-- #217: a take-back would replace saved progress for another import. -->
+    <v-dialog :model-value="!!takeBackConflict" max-width="480" @update:model-value="onTakeBackConflictDialog">
+      <v-card v-if="takeBackConflict" class="takeback-conflict">
+        <v-card-title class="text-wrap">Replace saved progress?</v-card-title>
+        <v-card-text>
+          This browser has saved progress for another import:
+          {{ takeBackConflict.succeeded.toLocaleString() }} of {{ takeBackConflict.total.toLocaleString() }} scrobbled.
+          Bringing these tracks here replaces it.
+        </v-card-text>
+        <v-card-actions class="flex-wrap">
+          <v-spacer />
+          <v-btn variant="text" @click="resolveTakeBackConflict('keep')">Keep it</v-btn>
+          <v-btn variant="text" @click="resolveTakeBackConflict('download')">Download it, then replace</v-btn>
+          <v-btn color="error" variant="flat" @click="resolveTakeBackConflict('replace')">Replace it</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
     <move-back-explainer v-model="explainingMoveBack" @continue="continueMoveBack" @cancel="cancelMoveBack" />
   </div>
 </template>
@@ -127,7 +145,8 @@ import BackgroundStatus from '@/components/BackgroundStatus.vue';
 import MoveBackExplainer from '@/components/MoveBackExplainer.vue';
 import HomeGetExport from '@/components/home/HomeGetExport.vue';
 import HomeReturning from '@/components/home/HomeReturning.vue';
-import StateManager from '@/services/StateManager';
+import StateManager, { ScrobbleState } from '@/services/StateManager';
+import { currentTakeBackContext, takeBackConflict as findTakeBackConflict } from '@/services/TakeBackConflict';
 import {
   detectReturning, HOME_DISMISSED_KEY, ReturningState, sameUser,
 } from '@/services/ReturningVisitor';
@@ -202,6 +221,12 @@ export default defineComponent({
       onVisibilityChange: null as (() => void) | null,
       /** "Scrobble the rest locally" is explaining the second Last.fm approval. */
       explainingMoveBack: false,
+      /** The job the explainer's Continue takes back. */
+      movingBackJobId: '',
+      /** The saved progress that take-back may replace, as the user agreed (#217). */
+      movingBackReplaces: '',
+      /** Saved progress for another import that a take-back would replace, being asked about (#217). */
+      takeBackConflict: null as null | { jobId: string; fingerprint: string; succeeded: number; total: number },
       /** "Checking for active scrobbling..." is asking again. */
       rechecking: false,
     };
@@ -461,23 +486,72 @@ export default defineComponent({
       (`takeBack` intent) and sends from this browser. That needs this
       browser's own Last.fm session, so without one Last.fm is asked first,
       after a word on why it asks again.
+
+      The tracks replace whatever progress is saved here, so saved progress
+      for another import is asked about first (#217): keep it (nothing moves),
+      download its progress file and then replace it, or replace it. The
+      answer names exactly that save (`replaces`); /scrobble checks it again.
     */
-    moveBack() {
+    async moveBack() {
       const r = this.returning;
       if (r.kind !== 'job' || r.source !== 'job' || this.statusBusy) { return; }
+      const jobId = r.job.id;
+      let saved: ScrobbleState | null = null;
+      try {
+        saved = await this.stateManager.loadState();
+      } catch {
+        // Unreadable here; /scrobble reads it again and refuses if it must.
+      }
+      const api = this.$store.state.lfmApi as LastFm;
+      const conflict = findTakeBackConflict(saved, currentTakeBackContext(jobId, api.getUserName()));
+      if (conflict && saved) {
+        (this as any)._conflictSaved = saved;
+        this.takeBackConflict = { jobId, ...conflict };
+        trackEvent('takeback_conflict_shown', {
+          saved_total_succeeded: conflict.succeeded, saved_original_total_tracks: conflict.total,
+        });
+        return;
+      }
+      this.startTakeBack(jobId);
+    },
+    startTakeBack(jobId: string, replaces?: string) {
       if ((this.$store.state.lfmApi as LastFm).isAuthenticated()) {
-        setSignInIntent({ kind: 'takeBack', jobId: r.job.id });
+        setSignInIntent({ kind: 'takeBack', jobId, ...(replaces ? { replaces } : {}) });
         this.$router.push('/scrobble');
         return;
       }
+      this.movingBackJobId = jobId;
+      this.movingBackReplaces = replaces || '';
       this.explainingMoveBack = true;
       trackEvent('move_back_explainer_shown');
     },
+    resolveTakeBackConflict(choice: 'keep' | 'download' | 'replace') {
+      const conflict = this.takeBackConflict;
+      this.takeBackConflict = null;
+      if (!conflict) { return; }
+      trackEvent('takeback_conflict_choice', {
+        choice, saved_total_succeeded: conflict.succeeded, saved_original_total_tracks: conflict.total,
+      });
+      if (choice === 'keep') { return; }
+      if (choice === 'download') {
+        this.stateManager.exportToFile((this as any)._conflictSaved as ScrobbleState);
+      }
+      this.startTakeBack(conflict.jobId, conflict.fingerprint);
+    },
+    // Closing the dialog any other way keeps the saved progress.
+    onTakeBackConflictDialog(open: boolean) {
+      if (!open) {
+        this.resolveTakeBackConflict('keep');
+      }
+    },
     continueMoveBack() {
-      const r = this.returning;
       trackEvent('move_back_explainer_choice', { choice: 'continue' });
-      if (r.kind !== 'job' || r.source !== 'job') { return; }
-      startSignIn(this.$store.state.lfmApi as LastFm, { kind: 'takeBack', jobId: r.job.id });
+      if (!this.movingBackJobId) { return; }
+      startSignIn(this.$store.state.lfmApi as LastFm, {
+        kind: 'takeBack',
+        jobId: this.movingBackJobId,
+        ...(this.movingBackReplaces ? { replaces: this.movingBackReplaces } : {}),
+      });
     },
     cancelMoveBack() {
       trackEvent('move_back_explainer_choice', { choice: 'cancel' });
