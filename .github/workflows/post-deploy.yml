@@ -35,10 +35,12 @@ jobs:
     # A green CI run is followed by CD, which triggers this again; checking now
     # would test the previous deploy. Worker PR runs aren't deploys. CD is
     # itself started by CI, so its own event is `workflow_run`, not `push`.
+    # Workflows are matched by file path: a run's `name` is its run-name, and
+    # cd.yml sets one ("Deploy <sha>").
     if: >-
       github.event_name != 'workflow_run' ||
-      ((github.event.workflow_run.event == 'push' || github.event.workflow_run.name == 'CD') &&
-       !(github.event.workflow_run.name == 'CI' && github.event.workflow_run.conclusion == 'success'))
+      ((github.event.workflow_run.event == 'push' || contains(github.event.workflow_run.path, '/cd.yml')) &&
+       !(contains(github.event.workflow_run.path, '/ci.yml') && github.event.workflow_run.conclusion == 'success'))
     # Pinned for the same reason as the E2E jobs in ci.yml.
     runs-on: ubuntu-24.04
     steps:
@@ -54,7 +56,7 @@ jobs:
         id: trigger
         env:
           EVENT: ${{ github.event_name }}
-          RUN_NAME: ${{ github.event.workflow_run.name }}
+          RUN_PATH: ${{ github.event.workflow_run.path }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           TITLE: ${{ github.event.workflow_run.display_title }}
@@ -63,6 +65,12 @@ jobs:
           if [ "$EVENT" = workflow_run ]; then
             # CD's head_sha is master's HEAD when it started, which can be newer
             # than what it deployed; cd.yml puts the deployed commit in its title.
+            case "$RUN_PATH" in
+              */cd.yml*) RUN_NAME=CD ;;
+              */ci.yml*) RUN_NAME=CI ;;
+              */worker.yml*) RUN_NAME=Worker ;;
+              *) RUN_NAME="$RUN_PATH" ;;
+            esac
             sha="$HEAD_SHA"
             if [ "$RUN_NAME" = CD ]; then
               titled=$(printf '%s' "$TITLE" | grep -oE '[0-9a-f]{40}' | head -1)
