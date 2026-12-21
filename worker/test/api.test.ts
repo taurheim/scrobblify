@@ -6,14 +6,19 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 import { schemaSql } from './schema';
-import { Sql, SqlResult, JobRow } from '../src/store';
-import { BlobStore, gzip, uploadChunk, CHUNK_TRACKS } from '../src/chunks';
+import {
+  Sql, SqlResult, JobRow, BLOB_STORAGE_BUDGET_BYTES, RETAINED_PLAYS_BUDGET,
+} from '../src/store';
+import {
+  BlobStore, gzip, uploadChunk, CHUNK_TRACKS, MAX_JOB_COMPRESSED_BYTES,
+} from '../src/chunks';
 import {
   encryptCredential, sha256Hex, randomId, signPayload, signHandoffState,
 } from '../src/crypto';
 import { issueSession, SESSION_TTL_SECONDS } from '../src/session';
 import {
   ALGORITHM_VERSION, TRACKS_PER_DAY, HANDOFF_TTL_SECONDS, failHandoff, reapExpiredHandoffs,
+  MAX_TRACKS_PER_JOB,
 } from '../src/handoff';
 import { handleRequest, ApiEnv, MIN_TRACKS_FOR_BACKGROUND, collapseToRanges } from '../src/api';
 import { assignTimestamps } from '../src/timestamps';
@@ -191,6 +196,67 @@ async function main() {
     await sql.run("UPDATE control SET paused = 1 WHERE id = 1");
     const paused: any = await (await handleRequest(env, req('/scrobblify/capacity'))).json();
     check('a paused worker advertises itself as unavailable', paused.available === false);
+  }
+
+  console.log('\n-- capacity counts what dormant jobs keep, as preflight does (#198, #215) --');
+  {
+    /** A dormant job's rows, as housekeeping leaves them: no slot, upload kept. */
+    const dormant = async (sql: Sql, id: string, plays: number, bytes: number) => {
+      await sql.run(
+        `INSERT INTO jobs (id, username, live_username, state, algorithm_version, total_tracks,
+            created_at, updated_at, credential_expires_at)
+         VALUES (?, ?, NULL, 'dormant', ?, ?, ?, ?, ?)`,
+        [id, `u_${id}`, ALGORITHM_VERSION, plays, NOW, NOW, NOW + 60 * 86400],
+      );
+      await sql.run(
+        `INSERT INTO chunks (job_id, chunk_index, r2_key, start_index, end_index, entry_count,
+            digest, compressed_bytes, uncompressed_bytes, verified, created_at)
+         VALUES (?, 0, ?, 0, ?, ?, 'd', ?, ?, 1, ?)`,
+        [id, `jobs/${id}/chunks/0`, plays, plays, bytes, bytes * 4, NOW],
+      );
+    };
+    const capacity = async (env: ApiEnv) => (
+      (await (await handleRequest(env, req('/scrobblify/capacity'))).json()) as any);
+    const preflightOk = async (env: ApiEnv, username: string, trackCount: number) => (
+      (await (await handleRequest(env, req('/scrobblify/handoff/preflight', {
+        method: 'POST',
+        body: JSON.stringify({
+          username, payloadDigest: 'd', trackCount, chunkCount: 1, declaredBytes: 10,
+        }),
+      }))).json()) as any);
+
+    const blobsFull = freshSql();
+    const blobsEnv = makeEnv(blobsFull, new MemoryBlobs());
+    for (let n = 0; n * MAX_JOB_COMPRESSED_BYTES < BLOB_STORAGE_BUDGET_BYTES; n += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await dormant(blobsFull, `b${n}`, 1000, MAX_JOB_COMPRESSED_BYTES);
+    }
+    const noBlobs = await capacity(blobsEnv);
+    check('dormant uploads filling blob storage close the offer, though no slot is used',
+      noBlobs.available === false && noBlobs.used === 0, noBlobs);
+    const refusedBlobs = await preflightOk(blobsEnv, 'newcomer', 5000);
+    check('and preflight refuses as full', refusedBlobs.reason === 'at_capacity', refusedBlobs);
+
+    const plays = freshSql();
+    const playsEnv = makeEnv(plays, new MemoryBlobs());
+    const room = 10_000;
+    let left = RETAINED_PLAYS_BUDGET - room;
+    for (let n = 0; left > 0; n += 1) {
+      const take = Math.min(left, MAX_TRACKS_PER_JOB);
+      // eslint-disable-next-line no-await-in-loop
+      await dormant(plays, `p${n}`, take, 100_000);
+      left -= take;
+    }
+    const some = await capacity(playsEnv);
+    check('the plays budget\'s room becomes the largest queue offered',
+      some.available === true && some.maxTracks === room, some);
+    check('a queue over it is refused', (await preflightOk(playsEnv, 'over', room + 1)).reason === 'at_capacity');
+    check('one within it is admitted', (await preflightOk(playsEnv, 'within', room - MIN_TRACKS_FOR_BACKGROUND + 1)).ok === true);
+    const none = await capacity(playsEnv);
+    check('and under the smallest queue background takes, nothing is offered',
+      none.available === false && none.maxTracks === MIN_TRACKS_FOR_BACKGROUND - 1, none);
+    const fresh = await capacity(makeEnv(freshSql(), new MemoryBlobs()));
+    check('an empty worker still offers a whole job', fresh.maxTracks === MAX_TRACKS_PER_JOB, fresh);
   }
 
   console.log('\n-- the unauthenticated live-job lookup --');

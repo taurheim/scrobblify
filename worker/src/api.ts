@@ -8,7 +8,7 @@
  * job's write-once blob.
  */
 import {
-  Sql, JobRow, readControl, countCommittedSlots, unresolvedSeconds,
+  Sql, JobRow, readControl, admissionRoom, unresolvedSeconds,
   REPEATABLE_HANDOFF_WINDOW_SECONDS, SLOT_AVAILABLE_SQL, TERMINAL_HANDOFF_STATES,
 } from './store';
 import {
@@ -386,13 +386,25 @@ export async function handleRequest(env: ApiEnv, request: Request): Promise<Resp
   // ---- capacity, so the SPA can decide whether to offer the option at all ----
   if (path === '/scrobblify/capacity' && request.method === 'GET') {
     const control = await readControl(env.sql);
-    const used = await countCommittedSlots(env.sql);
+    /*
+      The same three limits preflight's insert is held to (`reserveSlot`): a
+      slot, a whole job's blob storage, and room in the main database's
+      batch-row budget. Dormant jobs hold the last two without a slot, so a
+      free slot alone used to advertise room the preflight then refused.
+      `maxTracks` shrinks to the plays budget's room, so a queue that wouldn't
+      be admitted isn't offered; under `minTracks` nothing is.
+    */
+    const room = await admissionRoom(env.sql);
+    const maxTracks = Math.min(MAX_TRACKS_PER_JOB, room.playsLeft);
     return json(env, {
-      available: !control.paused && !control.halted && used < control.max_concurrent_jobs,
-      used,
+      available: !control.paused && !control.halted
+        && room.slotsUsed < control.max_concurrent_jobs
+        && room.storageAvailable
+        && maxTracks >= MIN_TRACKS_FOR_BACKGROUND,
+      used: room.slotsUsed,
       capacity: control.max_concurrent_jobs,
       minTracks: MIN_TRACKS_FOR_BACKGROUND,
-      maxTracks: MAX_TRACKS_PER_JOB,
+      maxTracks,
       chunkTracks: CHUNK_TRACKS,
     });
   }
