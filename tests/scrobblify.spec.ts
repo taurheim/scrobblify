@@ -1869,7 +1869,57 @@ test.describe('Signing in after choosing', () => {
     await expect(page.locator('text=Currently authenticated as: testuser')).toBeVisible({ timeout: 10000 });
     await expect(page.locator('text=3 tracks ready to scrobble')).toBeVisible({ timeout: 10000 });
     await expect(page.locator('.skipped-duplicates')).toHaveCount(0);
-    expect((await readSavedState(page))!.totalTracks).toBe(3);
+    const saved = await readSavedState(page);
+    expect(saved!.totalTracks).toBe(3);
+    // The check had its turn, so a later resume doesn't run it again (#184).
+    expect(saved!.duplicatesPending).toBe(false);
+  });
+
+  /*
+    #184: the deferred check lived only on the `send` intent, so a sign-in
+    whose intent was never acted on (the tab died, the trip was abandoned,
+    an hour passed) left the selection as saved progress that resumed
+    unchecked. The saved selection now carries the owed check itself.
+  */
+  test('a deferred duplicate check survives a lost sign-in intent (#184)', async ({ page }) => {
+    const library = await interceptLastFm(page);
+    await routeLastFmSignIn(page);
+    // The page that comes back from Last.fm finds no intent, as if the tab
+    // that recorded it had died.
+    await page.addInitScript(() => {
+      if (window.location.href.includes('token=')) {
+        sessionStorage.removeItem('scrobblify.signInIntent');
+      }
+    });
+    const startSec = Math.floor(Date.now() / 1000) - 86400;
+    const names = ['Alpha', 'Bravo', 'Charlie'];
+    const uts = (i: number) => startSec + i * 600;
+    library.add({
+      track: 'Alpha', artist: 'Band', album: '', uts: uts(0),
+    });
+    library.add({
+      track: 'Charlie', artist: 'Band', album: '', uts: uts(2),
+    });
+
+    await page.goto('/#/scrobble');
+    await expect(page.locator('.upload-step')).toBeVisible({ timeout: 10000 });
+    await uploadPlays(page, names, uts);
+    await page.locator('label:has-text("Check for duplicates")').click();
+    await page.locator('button:has-text("Find tracks")').click();
+    await expect(page.locator('text=Duplicates will be checked after you sign in.')).toBeVisible({ timeout: 30000 });
+    expect(await chooseAll(page)).toBe(3);
+    await scrobbleSelection(page);
+
+    await expect(page.locator('text=Currently authenticated as: testuser')).toBeVisible({ timeout: 10000 });
+    // Nothing carried the selection on, so it is offered as saved progress.
+    await expect(page.locator('text=Resume previous session')).toBeVisible({ timeout: 10000 });
+    expect((await readSavedState(page))!.duplicatesPending).toBe(true);
+    await page.getByRole('button', { name: 'Resume', exact: true }).click();
+    await expect(page.locator('text=Skipped 2 that are already on Last.fm.')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('text=1 tracks ready to scrobble')).toBeVisible();
+    const saved = await readSavedState(page);
+    expect(saved!.tracks.map((t: { track: string }) => t.track)).toEqual(['Bravo']);
+    expect(saved!.duplicatesPending).toBe(false);
   });
 
   test('a failed duplicate check after sign-in says so and keeps every play', async ({ page }) => {
@@ -3889,6 +3939,120 @@ test.describe('Session Resume', () => {
     completedIndices: [0], originalSucceededCount: 1, ...overrides,
   });
 
+  /*
+    #183: a browser can drop IndexedDB while keeping localStorage. Saved
+    progress then vanished without a trace, and an older progress file
+    imported with no warning, re-sending everything in between.
+  */
+  async function saveByPausing(page: Page, importId: string) {
+    let sent = 0;
+    await interceptLastFm(page);
+    // Slow sends, so the run is still going when it is paused.
+    await page.route('https://ws.audioscrobbler.com/**', async (route: Route) => {
+      if (new URLSearchParams(route.request().postData() || '').get('method') === 'track.scrobble') {
+        sent += 1;
+        await new Promise((resolve) => { setTimeout(resolve, 1500); });
+      }
+      await route.fallback();
+    });
+    await page.goto('/#/scrobble');
+    await mockLastFmAuth(page);
+    await seedSavedState(page, buildState({ importId }));
+    await page.reload();
+    await expect(page.locator('text=Resume previous session?')).toBeVisible({ timeout: 10000 });
+    await page.getByRole('button', { name: 'Resume', exact: true }).click();
+    await page.getByRole('button', { name: 'Scrobble', exact: true }).click();
+    await expect.poll(() => sent, { timeout: 20000 }).toBeGreaterThan(0);
+    // The app's own save is what leaves the marker.
+    await page.getByRole('button', { name: 'Pause & Save' }).click();
+    await expect(page.getByRole('button', { name: 'Resume Now' })).toBeEnabled({ timeout: 10000 });
+    expect(await page.evaluate(() => localStorage.getItem('scrobblify.savedProgressMarker'))).not.toBeNull();
+  }
+
+  async function importFile(page: Page, file: Record<string, unknown>) {
+    await page.locator('.drop-zone input[type="file"]').setInputFiles({
+      name: 'scrobblify-progress-2026-09-07.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify(file)),
+    });
+  }
+
+  test('an older progress file still warns after the browser dropped its saved progress (#183)', async ({ page }) => {
+    test.setTimeout(60000);
+    const events = captureEvents(page);
+    const importId = 'e1e2e3e4e5e6e7e8e9e0f1f2f3f4f5f6';
+    await saveByPausing(page, importId);
+
+    // What eviction or a privacy tool does: the whole database goes, localStorage stays.
+    await page.evaluate(() => new Promise<void>((resolve, reject) => {
+      const req = indexedDB.deleteDatabase('scrobblify');
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    }));
+    await page.reload();
+    await expect(page.locator('.upload-step')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('text=Resume previous session?')).toHaveCount(0);
+    await expect.poll(() => events.find((e) => e.name === 'saved_progress_missing')?.props)
+      .toMatchObject({ saved_original_total_tracks: 5 });
+    await importFile(page, olderFile({ importId }));
+
+    const dialog = page.locator('.progress-file-conflict');
+    await expect(dialog).toContainText('This browser had newer progress for this import');
+    await expect(dialog).toContainText('is no longer available in this browser');
+    await expect(dialog).toContainText('This file: 1 of 5');
+    // Nothing is left to keep, so it isn't offered.
+    await expect(dialog.locator('button:has-text("Keep newer progress")')).toHaveCount(0);
+    expect(events.find((e) => e.name === 'progress_file_conflict_shown')?.props)
+      .toMatchObject({ reason: 'saved_newer', saved_missing: true, file_succeeded: 1 });
+    await dialog.locator('button:has-text("Cancel")').click();
+    await expect(page.locator('text=tracks ready to scrobble')).toBeHidden();
+  });
+
+  test('progress another tab cleared on purpose is not taken for lost progress (#183)', async ({ page }) => {
+    test.setTimeout(60000);
+    const events = captureEvents(page);
+    const importId = 'e1e2e3e4e5e6e7e8e9e0f1f2f3f4f5f7';
+    await saveByPausing(page, importId);
+
+    /*
+      A clear that landed between another tab's save and its marker write:
+      the record is gone, the marker still names it. The database itself is
+      intact, so the progress was removed, not lost.
+    */
+    await page.evaluate(() => new Promise<void>((resolve, reject) => {
+      const request = indexedDB.open('scrobblify', 1);
+      request.onsuccess = () => {
+        const tx = request.result.transaction('scrobbleState', 'readwrite');
+        tx.objectStore('scrobbleState').delete('current');
+        tx.oncomplete = () => { request.result.close(); resolve(); };
+        tx.onerror = () => { request.result.close(); reject(tx.error); };
+      };
+      request.onerror = () => reject(request.error);
+    }));
+    expect(await page.evaluate(() => localStorage.getItem('scrobblify.savedProgressMarker'))).not.toBeNull();
+    await page.reload();
+    await expect(page.locator('.upload-step')).toBeVisible({ timeout: 10000 });
+    await importFile(page, olderFile({ importId }));
+    await expect(page.locator('text=4 tracks ready to scrobble')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('.progress-file-conflict')).toHaveCount(0);
+    expect(events.some((e) => e.name === 'saved_progress_missing')).toBe(false);
+  });
+
+  test('Discard is reported with what it discarded (#183)', async ({ page }) => {
+    const events = captureEvents(page);
+    await interceptLastFm(page);
+    await page.goto('/#/scrobble');
+    await mockLastFmAuth(page);
+    await seedSavedState(page, buildState());
+    await page.reload();
+    await expect(page.locator('text=Resume previous session?')).toBeVisible({ timeout: 10000 });
+    await page.getByRole('button', { name: 'Discard', exact: true }).click();
+    await expect(page.locator('text=Resume previous session?')).toBeHidden();
+    await expect.poll(() => events.find((e) => e.name === 'saved_progress_discarded')?.props)
+      .toEqual({ saved_total_succeeded: 3, saved_original_total_tracks: 5 });
+    expect(await readSavedState(page)).toBeNull();
+  });
+
   test('importing an older progress file asks before replacing newer saved progress', async ({ page }) => {
     await importProgressOver(page, buildState(), olderFile());
 
@@ -4490,6 +4654,90 @@ test.describe('Session Resume', () => {
     await expect(page.locator('text=Finished scrobbling')).toBeVisible({ timeout: 30000 });
     expect(scrobbled).toEqual(['Track 2', 'Track 3']);
     await expect(page.locator('text=We scrobbled 3 tracks')).toBeVisible();
+  });
+});
+
+/*
+  #218: a run wrote over (checkpoint, stop) or deleted (completion) progress
+  for another import that a sibling tab saved after the run was confirmed.
+  The other tab's save is written straight into IndexedDB, as it would be.
+*/
+test.describe('Saved progress from another tab', () => {
+  const OTHER = {
+    userName: 'testuser',
+    totalTracks: 5,
+    completedIndices: [0, 1],
+    failedIndices: [],
+    tracks: [1, 2, 3, 4, 5].map((n) => ({
+      track: `Other ${n}`, artist: 'Other Artist', album: '', timestamp: Date.UTC(2024, 0, n),
+    })),
+    originalTotalTracks: 5,
+    originalSucceededCount: 2,
+    importId: 'b0b1b2b3b4b5b6b7b8b9c0c1c2c3c4c5',
+    savedAt: new Date().toISOString(),
+  };
+
+  // Signed in, with `count` recent plays chosen and confirmed, on Send.
+  async function confirmFreshRun(page: Page, count: number, sendDelayMs: number): Promise<{ sent: () => number }> {
+    let sent = 0;
+    await goToUploadStep(page);
+    await page.route('https://ws.audioscrobbler.com/**', async (route: Route) => {
+      if (new URLSearchParams(route.request().postData() || '').get('method') === 'track.scrobble') {
+        sent += 1;
+        await new Promise((resolve) => { setTimeout(resolve, sendDelayMs); });
+      }
+      await route.fallback();
+    });
+    const startSec = Math.floor(Date.now() / 1000) - 86400;
+    const at = (i: number) => new Date((startSec + i * 600) * 1000).toISOString();
+    const plays = Array.from({ length: count }, (_, i) => play(`Song ${i + 1}`, 'Band', at(i)));
+    await uploadZip(page, await makeZip({ 'Streaming_History_Audio_2024_0.json': JSON.stringify(plays) }));
+    await page.locator('button:has-text("Find tracks")').click();
+    await page.locator('.upload-step button:has-text("Choose which tracks to scrobble")').click({ timeout: 30000 });
+    await page.locator('button:has-text("matching")').click();
+    await scrobbleSelection(page);
+    await expect(page.locator(`text=${count} tracks ready to scrobble`)).toBeVisible({ timeout: 10000 });
+    expect(await readSavedState(page)).toBeNull();
+    return { sent: () => sent };
+  }
+
+  test('a finished run leaves progress another tab saved meanwhile (#218)', async ({ page }) => {
+    test.setTimeout(60000);
+    await confirmFreshRun(page, 2, 0);
+    await seedSavedState(page, OTHER);
+    await page.getByRole('button', { name: 'Scrobble', exact: true }).click();
+    await expect(page.locator('text=Finished scrobbling >> visible=true')).toBeVisible({ timeout: 30000 });
+    await page.waitForTimeout(500);
+    expect(await readSavedState(page)).toEqual(OTHER);
+  });
+
+  test('a run\'s checkpoints don\'t write over another tab\'s import, and say so (#218)', async ({ page }) => {
+    test.setTimeout(90000);
+    const run = await confirmFreshRun(page, 30, 150);
+    await page.getByRole('button', { name: 'Scrobble', exact: true }).click();
+    await expect.poll(run.sent, { timeout: 15000 }).toBeGreaterThan(0);
+    await seedSavedState(page, OTHER);
+    // The checkpoint after 25 tracks is refused, and the run says it isn't saved.
+    const failed = page.locator('.save-failed');
+    await expect(failed).toContainText('Another tab saved progress for a different import here', { timeout: 30000 });
+    expect(await readSavedState(page)).toEqual(OTHER);
+    await expect(page.locator('text=Finished scrobbling >> visible=true')).toBeVisible({ timeout: 30000 });
+    await page.waitForTimeout(500);
+    expect(await readSavedState(page)).toEqual(OTHER);
+  });
+
+  test('a stop\'s save doesn\'t write over another tab\'s import (#218)', async ({ page }) => {
+    test.setTimeout(60000);
+    const events = captureEvents(page);
+    const run = await confirmFreshRun(page, 5, 1500);
+    await page.getByRole('button', { name: 'Scrobble', exact: true }).click();
+    await expect.poll(run.sent, { timeout: 15000 }).toBeGreaterThan(0);
+    await seedSavedState(page, OTHER);
+    await page.getByRole('button', { name: 'Pause & Save' }).click();
+    await expect(page.getByRole('button', { name: 'Resume Now' })).toBeEnabled({ timeout: 10000 });
+    await expect(page.locator('.save-failed')).toContainText('Another tab saved progress for a different import here');
+    expect(await readSavedState(page)).toEqual(OTHER);
+    expect(events.find((e) => e.name === 'scrobble_stopped')?.props).toMatchObject({ reason: 'manual', auto_saved: false });
   });
 });
 

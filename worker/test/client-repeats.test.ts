@@ -82,6 +82,42 @@ async function main() {
     check('no credit given', e.scrobbledByServer === 10, e.scrobbledByServer);
   }
 
+  console.log('\n-- each library play can confirm only one repeat (#196) --');
+  {
+    /*
+      Two entries with the same artist, track and second, and one play there.
+      Last.fm keeps one play per tuple, so at most one of them landed: crediting
+      both took a play out of the queue that was never stored.
+    */
+    const e = payload(
+      [track('A', 'One', BASE), track('A', 'One', BASE), track('B', 'Two', BASE + 5)],
+      [{ i: 0, sec: BASE }, { i: 1, sec: BASE }],
+    );
+    const r = await resolveExportedRepeats(e, windowOf([
+      { artist: 'A', track: 'One', timestampSec: BASE },
+    ]));
+    check('only one repeat is confirmed', r.settled === 1 && r.unresolved === 1 && r.freed === 0, r);
+    check('and credited once', e.scrobbledByServer === 11, e.scrobbledByServer);
+    check('the other stays queued, pinned to its second',
+      e.state.tracks.length === 2
+        && e.state.tracks[0].track === 'One'
+        && e.state.tracks[0].timestamp === BASE * 1000
+        && e.state.tracks[0].reTagged === false,
+      e.state.tracks);
+  }
+  {
+    // Two plays there confirm both.
+    const e = payload(
+      [track('A', 'One', BASE), track('A', 'One', BASE)],
+      [{ i: 0, sec: BASE }, { i: 1, sec: BASE }],
+    );
+    const r = await resolveExportedRepeats(e, windowOf([
+      { artist: 'A', track: 'One', timestampSec: BASE },
+      { artist: 'A', track: 'One', timestampSec: BASE },
+    ]));
+    check('two plays confirm two repeats', r.settled === 2 && e.state.tracks.length === 0, r);
+  }
+
   console.log('\n-- a different play on the second is ambiguous, not absence --');
   {
     /*

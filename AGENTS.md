@@ -251,6 +251,25 @@ dialog didn't ask about (withheld prompt, another tab) with "Go back and choose
 Resume or Start over". Importing an *older progress file* over
 newer saved progress is the next paragraph (#124).
 
+**Nor does a run replace or delete progress saved since it started** (#218).
+`persist()` only orders one page's writes, so a run confirmed with nothing
+saved used to overwrite (checkpoint, stop) or delete (completion) another
+import a sibling tab saved meanwhile. When a run starts (`slotForNewRun` as
+the selection is confirmed, `beginRunSlot` from `restoreFromState`), the
+slot's content is what it may replace: the user agreed to that (Start over,
+a progress file over other progress), or it is the run's own queue. Every run
+save (`saveRunState`: checkpoint, stop, Save Progress & Leave) is then a
+compare-and-set (`StateManager.saveStateIfMatching`) that writes only over an
+empty slot, the same `importId`, exactly that save (`savedFingerprint`:
+import id, `savedAt`, count) or the run's own last write; completion's clear
+is the same test through `clearStateIfMatching`. A refused save throws
+`SavedSlotTakenError`: the scrobble step's `.save-failed` alert adds
+"Another tab saved progress for a different import here, and it was left as
+it is.", a stop reports `auto_saved: false`, and the error is reported as
+`scrobblify.onCheckpoint` / `scrobblify.onAutoSave` /
+`scrobblify.onSaveAndExit` with that name. Counts never decide it, so blind
+mode (#224) changes nothing here. Since 2026-12.
+
 **An imported progress file never silently loses or repeats progress** (#124).
 Before restoring a file, `askAboutProgressFile` (`src/services/ProgressFileConflict.ts`)
 compares it with the saved progress and opens a dialog when:
@@ -272,7 +291,29 @@ and `progress_file_conflict_choice` (`choice`: `use_file` / `keep_saved` /
 `file_total_tracks`, `saved_succeeded`, `saved_total_tracks`. Before 2026-11-16
 a `session_resumed` with `source` `file`/`zip` at lower `completion_pct` than
 the user's previous event is this bug. Background-worker completions are not
-recorded, and a device with no local state has nothing to compare against.
+recorded.
+
+**A browser that lost its saved progress still warns** (#183). Every save
+also writes a small localStorage marker (`scrobblify.savedProgressMarker`:
+`importId`, `userName`, `originalSucceededCount`, `originalTotalTracks`,
+`savedAt`; an older save's marker never replaces a newer one's), and every
+write or delete of the saved record also writes an `intact` key in the same
+IndexedDB transaction, which nothing deletes. When the record is missing,
+`loadStateOrMissing` reads `intact` in the same transaction: present means
+the progress was cleared on purpose (by any tab, whatever the marker says,
+since a tab's marker write can land after another tab's clear); absent, with
+a marker, means the browser dropped the database (eviction, a privacy tool),
+and it emits `saved_progress_missing` (`marker_age_hours`,
+`saved_total_succeeded`, `saved_original_total_tracks`) once per marker per
+page load. `askAboutProgressFile` then compares an imported file with the
+marker, so an older file for the same import still gets `saved_newer`
+("This browser had newer progress for this import…", no Keep button, since
+there is nothing to keep), with `saved_missing: true` on both conflict
+events. The resume banner's **Discard** emits `saved_progress_discarded`
+(`saved_total_succeeded`, `saved_original_total_tracks`); before 2026-12 it
+emitted nothing, so a Discard looked exactly like data loss. A device with no
+local state at all (localStorage gone too) still has nothing to compare
+against.
 To keep files fresh, progress files are named `scrobblify-progress-YYYY-MM-DD-HHMM.json`
 (local time), and a stopped run's paused panel has a **Download progress file**
 button (`progress_file_downloaded`, same properties as `session_saved`) that
@@ -468,7 +509,7 @@ reached in-app by a user who is already signed in records an intent with
 | `send` (`importId`, `checkDuplicates`) | Confirming "Scrobble N tracks?" while signed out, on the tab path ("Start scrobbling", "scrobble locally") | The saved selection is restored onto Send |
 | `resume` | Home's Continue: through Last.fm when not signed in as the progress's owner, in-app when signed in; the sign-in banner's button after a refused *saved* resume | `resumeFromSaved`, which refuses by itself while sending is withheld |
 | `reconnect` | Home's "Re-connect to last.fm" while signed out, only when no worker is configured or its sign-in couldn't start; the sign-in banner's button after a refused progress file (#153) | Nothing; the resume banner takes over, or a server job sends the page to Home's status page |
-| `takeBack` (`jobId`) | The status page's "Scrobble the rest locally" (since 2026-11-22): in-app when this browser has a Last.fm session, else through Last.fm after the explainer | `takeBackFromIntent`: the job's progress is taken back if that job is still listed and can be exported; otherwise nothing (see "Home is the status page") |
+| `takeBack` (`jobId`, `replaces`) | The status page's "Scrobble the rest locally" (since 2026-11-22): in-app when this browser has a Last.fm session, else through Last.fm after the explainer | `takeBackFromIntent`: the job's progress is taken back if that job is still listed and can be exported, replacing only the saved progress `replaces` names (#217); otherwise nothing (see "Home is the status page") |
 
 The server path records no intent and never signs in to the browser
 application: it goes to Last.fm through the handoff (the worker's
@@ -564,7 +605,17 @@ with `clearStateIfMatching`. It gives up if the user has left Upload. If the
 check fails, the queue is sent unfiltered with the upload step's error dialog;
 if only the write fails, the filtered queue is sent from memory and checkpoints
 save it. Both report `scrobblify.deferredDuplicates`. A signed-in user's check
-still runs during upload, as before. **The server path never runs the deferred
+still runs during upload, as before. **The owed check is saved with the
+selection** (#184): the selection saved before the redirect carries
+`duplicatesPending: true`, so a sign-in whose intent is never acted on (the
+tab died, the trip was abandoned, the intent expired) doesn't lose it.
+Resuming that selection (`resumeFromSaved`, signed in as its user) runs
+`dropQueuedDuplicates` first, with the same compare-and-set writes, and every
+write of the checked queue sets it `false`, whether the check found
+duplicates, none, or failed. Before 2026-12, a `session_resumed`
+(`source: saved`) at 0 after `upload_parse_completed`
+`duplicates_deferred: true` with no `selection_resumed_after_sign_in` was a
+selection sent unchecked. **The server path never runs the deferred
 check**: a signed-out user who chooses "Let Scrobblify scrobble for me (beta)" hands
 over the queue unfiltered, because it is committed at preflight (its digest
 and count), before the worker's callback says who the user is. Re-dated plays,
@@ -824,6 +875,18 @@ the source of truth:
   re-checks them instead of re-sending. If the library can't be read (network,
   private profile) they stay pending, the run carries on, and the Complete step
   reports them as "sent, couldn't confirm" rather than counting them.
+- **Handed over.** A handoff uploads the pending plays too (#197), first
+  (after the head's own pin, if any), as pinned retries (`reTagged` with the second they were
+  sent with; `unconfirmedUploads` in `BackgroundHandoff.ts`), real-dated ones
+  included. The worker doesn't verify them, it repeats the identical tuple
+  outside the day budget: a no-op if the original landed, a second chance if
+  Last.fm dropped it, and a refusal is reported as a failure, never re-timed.
+  A play sent more than 13 days before the handoff, or on a second another
+  pin already holds, is left out, as every pending play was before. A
+  take-back before the worker sent them returns several pins, and
+  `stateFromExport` gives each its own second as a dated play
+  (`reTagged: false`) at the front. It used to keep none of them and hand
+  them back as ordinary re-tags, which take fresh seconds.
 - **Signed reads.** Every `user.getrecenttracks` (budget, verify, the upload
   duplicate check and a background take-back's repeat check) goes through
   `LastFm.readRecentTracks`, which signs it with the session key (`sk` +
@@ -907,10 +970,45 @@ hours in, with nothing sent. **Jobs that parked that day (about 3, on
 Try again on Home's status page.** Estimates (`describeJob`, `ServerChoice`)
 use `importBudget(0)`, 700 a day. What it still lacks is the read-back:
 `scrobbled_count` counts accepted replies, so the user's own scrobbler landing
-between the count and the send can still tip a day over, and pending browser
-plays handed over in a handoff are never verified. **Jobs before 2026-11-15
+between the count and the send can still tip a day over, and the repeats of
+pending browser plays handed over in a handoff (see "Handed over" above) are
+counted when accepted, not read back (#190). **Jobs before 2026-11-15
 paced to 2,700 a day: everything past ~750 on a day was lost and counted as
 scrobbled.**
+
+**A cron tick stays within D1's 50 queries per invocation** (#211). Workers
+Free allows 50, the main and blob databases together, and the tick used to
+take eight due jobs whatever they cost (about 30 queries each for four
+batches) after an unbounded handoff reaper (one select plus two queries per
+expired handoff), so a busy tick died part-way, possibly after a send whose
+outcome it couldn't record. `runTick` now counts every query
+(`TICK_QUERY_BUDGET`, 48) and the reaper is part of it: at most
+`MAX_REAPS_BEFORE_JOBS` (5) expired handoffs before the jobs, more after them
+if queries are left, the rest oldest first on later ticks. Work starts only if
+its worst case fits (the per-phase costs in `scheduler.ts`, with room held
+back for exits and one drain), and a job that doesn't fit is released without
+touching `last_run_at`, so it is first next tick. **Two jobs of four batches
+don't fit one tick, so busy jobs take turns** (still ~80 jobs' worth of 700 a
+day, above the 50-slot cap). The `tick` log line carries `queries`, `deferred`
+and `reaped`; an `errors` entry "query budget exceeded" means a cost constant
+is too low. While Last.fm refuses reads (error 33), a run reads its own sends
+for every day a batch touches in one query (`sentPerDay`), not one per day.
+`test/scheduler.test.ts` runs the worst cases through a D1 adapter that
+throws past 50.
+
+**Reconciliation never re-times a play it found** (#195). After a lost
+response, the cursor only passes the leading run of entries the read
+confirmed; everything after the first unconfirmed one is sent again. Entries
+found there used to be recorded `accepted`, which drops their second from the
+batch row (#159), so the resend gave them a fresh second beside the play
+already stored: a duplicate. `commitBatch` now records any entry past the
+cursor as `unknown`, so it keeps its second and names and `unresolvedSeconds`
+repeats it, which Last.fm drops as a repeat. A read cut short (three full
+pages, or ending inside a second) leaves entries unconfirmed the same way, and
+its `reconciled` audit row says `truncated: true`. A take-back's on-demand
+drain (`drainJobOnDemand`) checks its own job directly (#212); it used to be
+refused unless the job was among the eight least recently updated drainable
+ones, where dormant jobs, which the sweep never drains, collect.
 
 ## Import robustness
 
@@ -1268,8 +1366,8 @@ limit got the offer and a trip to Last.fm before the worker refused it as
 `too_large`. Its `role="button"` links answer Enter and Space.
 
 **The job limit stays at 60 days.** `MAX_TRACKS_PER_JOB` is
-`TRACKS_PER_DAY * 60` (42,000), the capacity probe's `maxTracks`.
-`worker/test/jobsize.test.ts` measures the worst-case upload (every play
+`TRACKS_PER_DAY * 60` (42,000), the capacity probe's `maxTracks` while
+there is room (see "Admission" below). `worker/test/jobsize.test.ts` measures the worst-case upload (every play
 distinct, seeded 24/40/40-character names, all re-tagged) at about 80 KB per
 1,000 plays, so 89,000 would fit `MAX_JOB_COMPRESSED_BYTES` (8 MB) with 10%
 headroom, and briefly was the limit. It went back because other costs grew
@@ -1301,6 +1399,40 @@ counts each statement), so an export costs ~11 queries however big the job
 the count needs more than 60 days at 700 a day, which today's limit never
 allows (42,000 is exactly 60 days). The mock worker's `MAX_TRACKS` matches;
 its `maxTracks` option raises it for a test.
+
+**Admission holds three limits in one statement** (#199, #198, #215).
+`reserveSlot` (`worker/src/store.ts`) inserts the preflight's handoff with
+`INSERT … SELECT … WHERE` all three hold, and no row inserted is
+`at_capacity`:
+
+| Limit | Counts | Budget |
+| --- | --- | --- |
+| Slots (`COMMITTED_SLOTS_SQL`) | jobs in `SLOT_CONSUMING_STATES`, plus open handoffs without a job | `max_concurrent_jobs` (50) |
+| Blob storage (`STORAGE_AVAILABLE_SQL`) | every chunk row's `compressed_bytes`, whatever its job's state, plus a whole `MAX_JOB_COMPRESSED_BYTES` (8 MB) for each handoff that may still upload (`issued`, `exchanging`, `pending_upload`), less what its job has uploaded; the new job needs a whole 8 MB | `BLOB_STORAGE_BUDGET_BYTES` (400 MB, of the blob database's 500 MB) |
+| Batch rows (`COMMITTED_PLAYS_SQL`) | `total_tracks` of every job not terminal (`dormant` included), or terminal with chunks left to sweep, plus the declared `track_count` of open handoffs without a job; the new job needs its own `trackCount` | `RETAINED_PLAYS_BUDGET` (3,000,000 plays, ~250 MB of settled rows at ~84 bytes, of the main database's 500 MB) |
+
+Slots alone don't bound storage, because a `dormant` job gives its slot up
+but keeps its upload and its batch rows for the 30-day take-back, so dormant
+jobs can pile up behind full slots. Nothing dormant is deleted early: a full
+budget refuses new jobs until housekeeping cancels expired ones and the blob
+sweep deletes their chunks and batch rows together (`deleteJobBlobs`). The
+batch-row budget is in plays because uploads compress to 20-30 bytes a play
+while a settled row keeps ~84, so the blob budget alone admitted retained jobs
+whose rows needed ~1.3 GB. 50 jobs of 42,000 are 2,100,000 plays, so slots
+stay the limit until dormant jobs accumulate. Not counted: `failures` rows,
+which a finished job keeps for 30 days after its batch rows are swept (one
+per failed play, usually a handful), and the rare batch row written after its
+job's sweep; the ~250 MB left over covers them. Before #199 the slot count
+was read before an unconditional insert, so two accounts' preflights could
+both take the last slot. `GET /scrobblify/capacity` evaluates the same
+expressions (`admissionRoom`): `available` needs all three, and `maxTracks` is
+`MAX_TRACKS_PER_JOB` or the batch-row room left, whichever is smaller (under
+`minTracks` nothing is offered). Reconnecting a dormant job
+(`reattachCredential`) takes a slot in its own conditioned update, but no
+storage: its upload and rows already count. Chunk uploads are held to 8 MB a
+job by `uploadChunk`, which is what the per-handoff reservation relies on
+(concurrent uploads for one job can get past that check, #226). None of this
+reads Last.fm, so blind mode (error 33) doesn't touch it.
 
 **Handing over without signing in** (since 2026-11-21). The worker takes a
 handoff and a sign-in with no username and adopts the Last.fm account that
@@ -1349,6 +1481,56 @@ authorises, at its callback:
   (`exchange_token_hash`, migration `006`), and a replay succeeds only with
   the same token; any other gets `?handoff=failed&reason=replay` and no
   session. Rows claimed before the migration have no hash and fail closed.
+- **A second approval withdraws the job it stranded** (#182). Last.fm can
+  redirect one handoff twice with different tokens (the approval given
+  twice, two authorise pages approved). The first callback makes the
+  `pending` job and its session goes to a response the browser dropped; the
+  second, the one the browser sees, is a `replay` with no session, so nothing
+  could ever upload to that job, and it held the account (`/job/live`, Home's
+  "Uploading your tracks…") until reaped an hour later. Now a replay with
+  another token asks Last.fm whose it is (`withdrawIfApprovedAgain`): only
+  when it names the handoff's own account, while the handoff is still
+  `pending_upload` and its job has **no chunk** (checked in the failing
+  statement itself, `failHandoff`'s `beforeUpload`), is the handoff failed
+  as `duplicate_approval` and its job cancelled. The answer is still
+  `replay`, and the browser's existing `handoff=failed` path (release the
+  freeze, forget the preflight) then finds nothing live and offers the
+  queue again. Junk or another account's token changes nothing; a chunk means
+  someone holds the session and is uploading, and a finalize needs every
+  chunk, so an uploading, finalizing or active job is never touched. The
+  cost: a session holder that hasn't sent its first chunk yet (a second tab,
+  or the browser whose navigation won when the dropped one arrives later)
+  has its upload refused and carries on locally. A callback that finds
+  another mid-exchange now waits for it (up to 20s, past `auth.getSession`'s
+  own 15s timeout) instead of answering `bad_state` at once, which stranded
+  the job the same way and turned a genuine duplicate into an error. If the
+  exchange outlasts even that (hung, or its invocation gone), a callback that
+  proves it approved the same handoff takes it over (`takeOverStalledExchange`):
+  the same token, or another Last.fm exchanges for the handoff's account (or
+  any account while an anonymous handoff hasn't adopted one) fails it as
+  `exchange_stalled` / `duplicate_approval`, and answers `exchange_failed` /
+  `replay`. That is safe because the creation batch claims the handoff
+  (`exchanging` → `pending_upload`) before inserting the job, in one
+  transaction: an exchange whose handoff was ended meanwhile stores no job
+  and no key and answers `superseded` (or `expired` when the reaper ended it,
+  #191, which used to leave a `pending` job holding the account and key for
+  good). If creation wins after the reaper read the handoff, `failHandoff`
+  cancels the newly linked job using the link read inside its failure batch,
+  not the earlier snapshot's `job_id`, and destroys its key in that same
+  transaction. Junk or another account's token leaves a stalled exchange
+  alone and answers `bad_state`. A replay used to cost no Last.fm call; now each
+  token other than the winner's costs an `auth.getSession`, so a handoff
+  asks about at most three of them (`MAX_OTHER_TOKEN_EXCHANGES`, counted in
+  `exchange_attempts`) and refuses the rest unasked. Whoever holds the state
+  can use those three up with junk first, which only costs the withdrawal.
+  `auth.getSession` is an auth call, not a read, so Last.fm's error 33
+  (reads refused without Pro) doesn't reach it; any error there just means
+  "not proven" and changes nothing. If neither helps (Last.fm wouldn't
+  exchange the token), Home's `pending` row turns into "This upload didn't
+  finish. Cancel it to start again." once the job is 5 minutes old.
+  `background_handoff_failed` `reason: replay` doesn't say which happened;
+  `home_returning_shown` `job_state: pending` right after it means nothing
+  was withdrawn.
 
 The mock worker adopts `testuser` (`MOCK_USER`, or its `username` option) for
 an anonymous preflight or sign-in and names it in the shim URL (`user=`, which
@@ -1588,7 +1770,7 @@ every state that has them (marked "+ manage"):
 
 | Job | Line | Main action |
 | --- | --- | --- |
-| `pending` | "Uploading your tracks…" (approved, the browser's upload not finished; nothing sends yet) | Cancel only |
+| `pending` | "Uploading your tracks…" (approved, the browser's upload not finished; nothing sends yet), or "This upload didn't finish. Cancel it to start again." once the job is 5 minutes old (#182) | Cancel only |
 | `active` | "This will finish around {date}" (`estimatedCompletionSec`), then "Scrobbling remotely, it's safe to close this tab." | Pause, + manage |
 | `active`, reason `DAY_FULL_REASON` | "Can't upload any more due to last.fm rules. Will continue at {time}" (`nextRunAt`, else `waitingUntil`; the day is named past local midnight), same second line | Pause, + manage |
 | `paused` | "Paused" | Resume, + manage |
@@ -1690,6 +1872,29 @@ browser). The explainer emits `move_back_explainer_shown` and
 `move_back_explainer_choice` (`choice`: `continue` / `cancel`; closing it any
 other way counts as `cancel`).
 
+**The take-back never replaces another import's saved progress unasked**
+(#217, since 2026-12). It saves into the one saved-progress slot, and used to
+write over whatever was there. When this browser has saved progress for
+another import (`takeBackConflict` in `src/services/TakeBackConflict.ts`),
+Home first opens "Replace saved progress?" with its counts: **Keep it**
+(nothing moves), **Download it, then replace** (its progress file first) or
+**Replace it**; closing it keeps it. It emits `takeback_conflict_shown` and
+`takeback_conflict_choice` (`choice`: `keep` / `download` / `replace`), both
+with `saved_total_succeeded` and `saved_original_total_tracks`. A copy of
+this job's own queue (the handed-over import, or a stale snapshot condemned
+for this job) is replaced without asking, as before. The answer travels in
+the intent as `replaces`, the `savedFingerprint` of exactly that save, and
+`takeBackProgress` checks again before pausing or exporting anything
+(`takeBackSlotCheck`). It refuses, emitting `background_takeback_refused`
+(`reason`), when the slot holds another import it wasn't allowed to replace
+(`saved_progress`), the slot can't be read (`saved_unreadable`), a tab is
+freezing a queue to hand it over (`handover_in_progress`), or a take-back of
+another job is unresolved (`unresolved_other`). The save itself is a
+compare-and-set against the slot as checked, so a tab saving in between is
+never written over: the take-back then fails with "The progress saved in
+this browser changed while your tracks were coming back…", its export claim
+kept for a retry from the status page.
+
 On `/scrobble`, `takingBack` is set before the first render
 (`arrivingToTakeBack`): it keeps the page from going back to Home, quiets
 `AuthenticateStep`'s own failure prompts and shows "Downloading progress from
@@ -1703,6 +1908,14 @@ job sends the page back to Home. Success cancels the job, so it is never
 shown again: the page stays, with the tracks restored, "Your remaining tracks
 are back in this browser. Choose "Resume" to carry on here." and Resume
 (`background_job_reclaimed`, `job_id`, `uncertain`).
+
+Plays the worker sent but never had answered come back as repeats, and the
+take-back looks each one up on Last.fm (`resolveExportedRepeats`): a matching
+play credits it, an empty second hands it back to be re-dated, anything else
+keeps it pinned to its second. **One library play credits one repeat** (#196):
+a match is used up, so two exported entries with the same artist, track and
+second (a real date repeated across batches) can't both be credited for one
+stored play; the second stays pinned, which Last.fm drops if it is a repeat.
 
 **The take-back's tab ignores its own ownership release** (#148). Releasing
 the queue-owner record posts on a `BroadcastChannel`, which also reaches the

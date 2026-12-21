@@ -14,14 +14,15 @@ import { trackEvent } from '@/services/Analytics';
  *             the sign-in banner after a refused progress file)
  *   recover   a recovery page is waiting for the user to sign in
  *   takeBack  Home's "Scrobble the rest locally": take server job `jobId`'s
- *             remaining tracks back into this browser
+ *             remaining tracks back into this browser, replacing the saved
+ *             progress `replaces` names, if the user agreed to (#217)
  */
 export type SignInPurpose =
   | { kind: 'send'; importId: string; checkDuplicates: boolean }
   | { kind: 'resume' }
   | { kind: 'reconnect' }
   | { kind: 'recover' }
-  | { kind: 'takeBack'; jobId: string };
+  | { kind: 'takeBack'; jobId: string; replaces?: string };
 
 /**
  * A recorded purpose. `inApp` says how the page acting on it is reached:
@@ -57,7 +58,12 @@ function parseIntent(raw: string | null): SignInIntent | null {
       };
     }
     if (parsed.kind === 'takeBack' && typeof parsed.jobId === 'string' && parsed.jobId) {
-      return { kind: 'takeBack', jobId: parsed.jobId, ...meta };
+      return {
+        kind: 'takeBack',
+        jobId: parsed.jobId,
+        ...(typeof parsed.replaces === 'string' && parsed.replaces ? { replaces: parsed.replaces } : {}),
+        ...meta,
+      };
     }
   } catch {
     // Not ours, or damaged: no intent.
