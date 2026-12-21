@@ -42,6 +42,22 @@ async function get(url, init = {}) {
 
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
+// True when `deployed` is a later commit than `expected` on GitHub: a newer
+// deploy went live before this check ran, which is not a failure.
+async function isNewer(expected, deployed) {
+  const { GITHUB_TOKEN, GITHUB_REPOSITORY } = process.env;
+  if (!GITHUB_TOKEN || !GITHUB_REPOSITORY || !deployed) return false;
+  try {
+    const res = await fetch(`https://api.github.com/repos/${GITHUB_REPOSITORY}/compare/${expected}...${deployed}`, {
+      headers: { authorization: `Bearer ${GITHUB_TOKEN}`, accept: 'application/vnd.github+json', 'user-agent': UA },
+      signal: AbortSignal.timeout(20000),
+    });
+    return res.ok && (await res.json()).status === 'ahead';
+  } catch {
+    return false;
+  }
+}
+
 async function checkVersion(expectSha) {
   const deadline = Date.now() + (expectSha ? EXPECT_SHA_WAIT_MS : 0);
   let last;
@@ -50,8 +66,10 @@ async function checkVersion(expectSha) {
       const res = await get(new URL('version.json', SITE));
       const cc = res.headers.get('cache-control') || '';
       last = res.ok ? await res.json() : { status: res.status };
-      if (res.ok && (!expectSha || last.fullSha === expectSha)) {
-        record('version.json is served', true, `build ${last.run} (${last.sha}), built ${last.builtAt}`);
+      const newer = res.ok && expectSha && last.fullSha !== expectSha && await isNewer(expectSha, last.fullSha);
+      if (res.ok && (!expectSha || last.fullSha === expectSha || newer)) {
+        const note = newer ? `; a newer build than ${expectSha.slice(0, 7)} is already live` : '';
+        record('version.json is served', true, `build ${last.run} (${last.sha}), built ${last.builtAt}${note}`);
         record('version.json has Cache-Control: no-cache', /no-cache/.test(cc), cc || 'no Cache-Control header');
         return last;
       }

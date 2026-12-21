@@ -1,4 +1,8 @@
 name: CD
+# The run's own head_sha is master's HEAD when CD started, which can be newer
+# than the build it deploys. post-deploy.yml reads the deployed commit from
+# this title instead.
+run-name: Deploy ${{ github.event.workflow_run.head_sha }}
 
 on:
   workflow_run:
@@ -26,7 +30,24 @@ jobs:
           for f in .htaccess index.html version.json; do
             test -f "dist/$f" || { echo "::error::dist/$f is missing from the artifact"; exit 1; }
           done
+      # The host's FTP sometimes times out on connect ("Timeout (control
+      # socket)", twice on 2026-12-21). The sync only uploads what differs from
+      # .ftp-deploy-sync-state.json, so a second attempt is safe.
       - name: Deploy via FTP
+        id: ftp
+        continue-on-error: true
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.6
+        with:
+          server: ${{ secrets.FTP_HOST }}
+          username: ${{ secrets.FTP_USER }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          local-dir: ./dist/
+          server-dir: /
+      - name: Wait before retrying
+        if: steps.ftp.outcome == 'failure'
+        run: sleep 60
+      - name: Deploy via FTP (retry)
+        if: steps.ftp.outcome == 'failure'
         uses: SamKirkland/FTP-Deploy-Action@v4.3.6
         with:
           server: ${{ secrets.FTP_HOST }}
