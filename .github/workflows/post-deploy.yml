@@ -33,10 +33,11 @@ jobs:
   check:
     name: Check production
     # A green CI run is followed by CD, which triggers this again; checking now
-    # would test the previous deploy. Worker PR runs aren't deploys.
+    # would test the previous deploy. Worker PR runs aren't deploys. CD is
+    # itself started by CI, so its own event is `workflow_run`, not `push`.
     if: >-
       github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.event == 'push' &&
+      ((github.event.workflow_run.event == 'push' || github.event.workflow_run.name == 'CD') &&
        !(github.event.workflow_run.name == 'CI' && github.event.workflow_run.conclusion == 'success'))
     # Pinned for the same reason as the E2E jobs in ci.yml.
     runs-on: ubuntu-24.04
@@ -56,12 +57,20 @@ jobs:
           RUN_NAME: ${{ github.event.workflow_run.name }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          TITLE: ${{ github.event.workflow_run.display_title }}
           RUN_HTML: ${{ github.event.workflow_run.html_url }}
         run: |
           if [ "$EVENT" = workflow_run ]; then
-            echo "label=after $RUN_NAME (${HEAD_SHA:0:7}, $CONCLUSION)" >> "$GITHUB_OUTPUT"
+            # CD's head_sha is master's HEAD when it started, which can be newer
+            # than what it deployed; cd.yml puts the deployed commit in its title.
+            sha="$HEAD_SHA"
+            if [ "$RUN_NAME" = CD ]; then
+              titled=$(printf '%s' "$TITLE" | grep -oE '[0-9a-f]{40}' | head -1)
+              [ -n "$titled" ] && sha="$titled"
+            fi
+            echo "label=after $RUN_NAME (${sha:0:7}, $CONCLUSION)" >> "$GITHUB_OUTPUT"
             if [ "$RUN_NAME" = CD ] && [ "$CONCLUSION" = success ]; then
-              echo "expect_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+              echo "expect_sha=$sha" >> "$GITHUB_OUTPUT"
             fi
             if [ "$CONCLUSION" != success ] && [ "$CONCLUSION" != skipped ]; then
               printf 'extra=[{"check":"%s on master succeeded","ok":false,"detail":"%s: %s"}]\n' \
@@ -73,6 +82,10 @@ jobs:
 
       - name: HTTP smoke checks
         continue-on-error: true
+        env:
+          # Lets smoke.mjs accept a newer build that went live meanwhile.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           args="--out smoke.json"
           if [ -n "${{ steps.trigger.outputs.expect_sha }}" ]; then args="$args --expect-sha ${{ steps.trigger.outputs.expect_sha }}"; fi
