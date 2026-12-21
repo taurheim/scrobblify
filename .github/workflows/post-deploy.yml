@@ -33,10 +33,11 @@ jobs:
   check:
     name: Check production
     # A green CI run is followed by CD, which triggers this again; checking now
-    # would test the previous deploy. Worker PR runs aren't deploys.
+    # would test the previous deploy. Worker PR runs aren't deploys. CD is
+    # itself started by CI, so its own event is `workflow_run`, not `push`.
     if: >-
       github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.event == 'push' &&
+      ((github.event.workflow_run.event == 'push' || github.event.workflow_run.name == 'CD') &&
        !(github.event.workflow_run.name == 'CI' && github.event.workflow_run.conclusion == 'success'))
     # Pinned for the same reason as the E2E jobs in ci.yml.
     runs-on: ubuntu-24.04
