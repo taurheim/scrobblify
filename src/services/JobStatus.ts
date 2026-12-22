@@ -12,7 +12,7 @@ import { ImportStatus, isJobDismissed, JobStatus } from '@/services/BackgroundSc
 
 export type StatusAction =
   | 'pause' | 'resume' | 'reconnect' | 'signInAgain' | 'tryAgain'
-  | 'signIn' | 'moveBack' | 'cancel' | 'checkItOut' | 'newImport';
+  | 'signIn' | 'moveBack' | 'retryMoveBack' | 'cancel' | 'checkItOut' | 'newImport';
 
 /** A piece of the status line: text, a link, or a button running an action. */
 export interface LinePart {
@@ -303,7 +303,7 @@ export function viewFromJob(
       */
       if (opts.takeBackFailed) {
         return view({
-          bar: progress, line: 'Couldn\'t move your progress back. It\'s safe on our server.', secondary: ['moveBack'],
+          bar: progress, line: 'Couldn\'t move your progress back. It\'s safe on our server.', secondary: ['retryMoveBack'],
         });
       }
       return view({ bar: progress, line: 'Downloading progress from scrobblify servers...' });

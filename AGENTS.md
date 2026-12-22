@@ -1766,7 +1766,12 @@ another account) over a labelled bar, `{done} / {total} · {pct}%`, over the
 whole import when the record applies (see `handedOverImport` above). Pause and
 Resume sit beside the bar; any other main action is a block button under the
 line. "Scrobble the rest locally" and **Cancel** are text buttons under it in
-every state that has them (marked "+ manage"):
+every state that has them (marked "+ manage"). The take-back button reads "I
+changed my mind, I want to scrobble locally instead" (since 2026-12-22: right
+after the ramp to 100%, 4 of 6 users who handed over took the job back within a
+minute and handed it over again); only the retry after this tab's failed
+take-back (`retryMoveBack`) still says "Scrobble the rest locally". Its
+`background_job_reclaimed` and intent are unchanged.
 
 | Job | Line | Main action |
 | --- | --- | --- |
