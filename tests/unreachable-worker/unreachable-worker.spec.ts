@@ -987,7 +987,9 @@ test.describe('Home as the status page', () => {
   const SESSION_KEY = 'scrobblify.background.session';
   const SAFE = "Scrobbling remotely, it's safe to close this tab.";
   const CARD = '.status-card';
-  const MOVE_BACK = 'Scrobble the rest locally';
+  const MOVE_BACK = 'I changed my mind, I want to scrobble locally instead';
+  // The same action after this tab's take-back failed.
+  const RETRY_MOVE_BACK = 'Scrobble the rest locally';
   const DAY_SEC = 86400;
 
   type StatusOptions = {
@@ -1188,6 +1190,23 @@ test.describe('Home as the status page', () => {
       actions: ['Start a new import'],
     },
   ];
+
+  // The take-back's label is long; on a phone it must wrap, not run off the card.
+  test('the take-back button fits a phone screen', async ({ page, baseURL }) => {
+    await page.setViewportSize({ width: 360, height: 740 });
+    await openStatus(page, baseURL, { job: {} });
+    const card = page.locator(CARD);
+    const button = card.locator(`.status-action:has-text("${MOVE_BACK}")`);
+    await expect(button).toBeVisible({ timeout: 15000 });
+    const b = (await button.boundingBox())!;
+    const c = (await card.boundingBox())!;
+    expect(b.x).toBeGreaterThanOrEqual(c.x);
+    expect(b.x + b.width).toBeLessThanOrEqual(c.x + c.width);
+    // Nothing clipped inside the button either.
+    const clipped = await button.evaluate((el) => [el, ...el.querySelectorAll('*')]
+      .some((e) => e.scrollWidth > e.clientWidth + 1));
+    expect(clipped).toBe(false);
+  });
 
   for (const row of ROWS) {
     test(`a job ${row.name} shows its line and buttons`, async ({ page, baseURL }) => {
@@ -1616,8 +1635,8 @@ test.describe('Home as the status page', () => {
 
     await expect(page).toHaveURL(/\/#\/$/, { timeout: 15000 });
     await expect(card.locator('.status-line')).toHaveText('Couldn\'t move your progress back. It\'s safe on our server.', { timeout: 15000 });
-    await expect(card.locator('.status-action')).toHaveText([MOVE_BACK]);
-    await card.locator(`.status-action:has-text("${MOVE_BACK}")`).click();
+    await expect(card.locator('.status-action')).toHaveText([RETRY_MOVE_BACK]);
+    await card.locator(`.status-action:has-text("${RETRY_MOVE_BACK}")`).click();
     await expectMovedBack(page, mock);
     expect(exports).toBe(2);
   });

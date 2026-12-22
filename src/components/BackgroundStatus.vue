@@ -148,7 +148,9 @@ const LABELS: Record<StatusAction, string> = {
   signInAgain: 'Sign in again',
   tryAgain: 'Try again',
   signIn: 'Sign in',
-  moveBack: 'Scrobble the rest locally',
+  moveBack: 'I changed my mind, I want to scrobble locally instead',
+  // After this tab's take-back failed: the same action, tried again.
+  retryMoveBack: 'Scrobble the rest locally',
   cancel: 'Cancel',
   checkItOut: 'Check it out!',
   newImport: 'Start a new import',
@@ -166,6 +168,7 @@ const EVENTS: Partial<Record<StatusAction, StatusEvent>> = {
   tryAgain: 'try-again',
   signIn: 'sign-in',
   moveBack: 'move-back',
+  retryMoveBack: 'move-back',
   newImport: 'new-import',
 };
 
