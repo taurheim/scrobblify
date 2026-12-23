@@ -583,8 +583,13 @@ async function main() {
     first made the job; its session went to a response nobody read. The
     second, the one the browser saw, is a replay with no session, so nothing
     could ever upload to that job, and it held the account until reaped.
+
+    #244: that second answer used to be the browser's dead end. When the token
+    it presents proves the same account and the job is still unuploaded, the
+    withdrawal succeeds and the answer is `retry`, so the page can offer the
+    handoff again instead of saying it failed. The session is still refused.
   */
-  console.log('\n-- a second approval of the same handoff withdraws the job it stranded (#182) --');
+  console.log('\n-- a second approval of the same handoff withdraws the job it stranded (#182, #244) --');
   for (const username of ['Listener', undefined]) {
     const label = username ? 'named' : 'anonymous';
     const sql = freshSql();
@@ -613,9 +618,14 @@ async function main() {
     check(`the first approval succeeds (${label})`, unread.searchParams.get('handoff') === 'ok', unread.toString());
     // eslint-disable-next-line no-await-in-loop
     const seen = await callback('tok-b');
-    check(`the second answers replay (${label})`,
-      seen.searchParams.get('handoff') === 'failed' && seen.searchParams.get('reason') === 'replay', seen.toString());
+    check(`the second answers retry, not a dead end (${label})`,
+      seen.searchParams.get('handoff') === 'failed' && seen.searchParams.get('reason') === 'retry', seen.toString());
     check(`with no session (${label})`, seen.hash === '', seen.hash);
+    // eslint-disable-next-line no-await-in-loop
+    const junk = await callback('attacker-junk');
+    check(`a junk token is still refused as a replay (${label})`,
+      junk.searchParams.get('handoff') === 'failed' && junk.searchParams.get('reason') === 'replay', junk.toString());
+    check(`and carries no session either (${label})`, junk.hash === '', junk.hash);
     // eslint-disable-next-line no-await-in-loop
     check(`the user no longer reads as live (${label})`, await isLive() === false);
     // eslint-disable-next-line no-await-in-loop

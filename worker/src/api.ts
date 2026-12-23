@@ -573,7 +573,8 @@ export async function handleRequest(env: ApiEnv, request: Request): Promise<Resp
     // another's job. A replay only gets this far with the token that won the
     // exchange; any other is a `replay` failure above, with no session (#157),
     // which withdraws a job nobody can upload to when the token is the same
-    // account's (#182).
+    // account's (#182). That withdrawal answers `retry` instead (#244): the
+    // browser is told to offer the handoff again, and still gets no session.
     const row = await env.sql.first<HandoffRow>(
       'SELECT * FROM handoffs WHERE id = ?', [result.handoffId],
     );
