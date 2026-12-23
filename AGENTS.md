@@ -1317,8 +1317,9 @@ here: a file exported before `beginHandoff` minted its id.
 `npx playwright test -c playwright.unreachable-worker.config.ts` covers this
 against a build whose worker URL cannot resolve; the default config ignores
 `tests/unreachable-worker/` because its build has no worker URL at all. CI
-runs both. It uses port 8471, because other local worktrees commonly occupy
-the 809x range.
+runs both. It uses port 8471 by default, because other local worktrees
+commonly occupy the 809x range; override it with `UNREACHABLE_WORKER_PORT`
+when 8471 is taken (a separate variable from `PORT`, see below).
 
 The opt-in is sticky (localStorage) rather than read from the URL, because
 the query string does not survive the flow: `stripQuery` discards all of it on
@@ -2046,6 +2047,19 @@ $port = Get-Random -Minimum 8100 -Maximum 9000
 while (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) { $port++ }
 $env:PORT = $port
 npx playwright test   # or: npm run serve / npm run dev:mock
+```
+
+`playwright.unreachable-worker.config.ts` starts its own server (with
+`VUE_APP_BACKGROUND_API` compiled in) and honours `UNREACHABLE_WORKER_PORT`
+instead, default 8471. A separate variable because `PORT` may already be set
+for the default config's server, whose build has no worker URL. The same
+free-port loop works:
+
+```powershell
+$port = Get-Random -Minimum 8500 -Maximum 9000
+while (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) { $port++ }
+$env:UNREACHABLE_WORKER_PORT = $port
+npx playwright test -c playwright.unreachable-worker.config.ts
 ```
 
 Set `PORT` in the **same command** that starts the server or runs the tests —
