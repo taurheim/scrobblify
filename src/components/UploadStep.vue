@@ -386,7 +386,7 @@ export default defineComponent({
       parsedData.sort((a, b) => a.listenDate.getTime() - b.listenDate.getTime());
       this.logs.push(`Found ${parsedData.length} plays in your spotify listening history.`);
       if (skippedRows > 0) {
-        this.logs.push(`Skipped ${skippedRows} plays whose artist, track or date couldn't be read.`);
+        this.logs.push(`Skipped ${skippedRows} plays with no usable artist, track or date.`);
       }
 
       let newData: SpotifyListen[] = [];

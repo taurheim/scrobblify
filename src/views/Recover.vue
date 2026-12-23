@@ -276,7 +276,7 @@ export default defineComponent({
           this.warningMessage = `Warning: skipped ${parsed.failedFiles.length} of ${parsed.historyFiles.length} history file(s) — some of your export could not be checked.`;
         }
         if (parsed.skippedRows > 0) {
-          this.warningMessage = `${this.warningMessage ? `${this.warningMessage} ` : ''}Skipped ${parsed.skippedRows} plays whose artist, track or date couldn't be read.`;
+          this.warningMessage = `${this.warningMessage ? `${this.warningMessage} ` : ''}Skipped ${parsed.skippedRows} plays with no usable artist, track or date.`;
         }
 
         const validListens = await this.scrobblify.removeInvalidListens(
