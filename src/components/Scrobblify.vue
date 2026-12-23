@@ -2309,6 +2309,11 @@ export default defineComponent({
           this.showReauth = true;
           this.reauthFixNow = false;
           this.reauthLabelText = 'Sign in to see it';
+        } else if (reason === 'retry') {
+          // #244: Last.fm answered this handoff twice and this was the losing
+          // redirect. The worker already withdrew the job nobody could upload
+          // to; the selection is still here, so the offer can be made again.
+          this.backgroundNotice = 'Last.fm answered twice; try again.';
         } else {
           this.backgroundNotice = 'Last.fm didn\'t finish the approval, so nothing changed.';
         }

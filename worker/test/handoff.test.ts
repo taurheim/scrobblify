@@ -68,6 +68,8 @@ class FakeLastFm {
   /** Tokens it exchanged for a key; a junk token is refused, as Last.fm does. */
   public exchanged = 0;
 
+  private spent = new Set<string>();
+
   constructor(
     private username: string,
     private behaviour: 'ok' | 'throw' = 'ok',
@@ -75,9 +77,10 @@ class FakeLastFm {
 
   async getSession(token: string) {
     this.getSessionCalls += 1;
-    if (this.behaviour === 'throw' || token.includes('junk')) {
+    if (this.behaviour === 'throw' || token.includes('junk') || this.spent.has(token)) {
       throw new Error('Last.fm API error 4 (HTTP 200): Invalid token');
     }
+    this.spent.add(token);
     this.exchanged += 1;
     return { sessionKey: `sk-for-${this.username}-${token}`, username: this.username };
   }
@@ -331,6 +334,68 @@ async function main() {
       && !JSON.stringify(handoffBefore).includes('"tok"'), handoffBefore.exchange_token_hash);
 
   /*
+    #244: Last.fm answers one handoff twice, and the browser lands on the
+    losing redirect. That answer must not be a dead end. When the token proves
+    the same account and the job is still unuploaded, the pending job is
+    withdrawn and the answer is `retry`; the session is refused exactly as
+    for a replay, and every other replay keeps its meaning.
+  */
+  console.log('\n-- callback: a second approval of the same account answers retry (#244) --');
+  {
+    const db4 = freshDb();
+    const p4 = await preflight(db4, req('alice'), SIGNING_KEY, CALLBACK, NOW) as any;
+    const same = new FakeLastFm('Alice');
+    // eslint-disable-next-line no-await-in-loop
+    const first = await handleCallback(
+      db4, same as any, { state: p4.state, token: 'tok-a' }, SIGNING_KEY, CRED_KEY, NOW,
+    );
+    check('the first approval makes the job', first.ok && (first as any).jobId, first);
+    // eslint-disable-next-line no-await-in-loop
+    const second = await handleCallback(
+      db4, same as any, { state: p4.state, token: 'tok-b' }, SIGNING_KEY, CRED_KEY, NOW + 7,
+    );
+    check('the second answers retry, not replay',
+      !second.ok && (second as any).reason === 'retry', second);
+    check('and its token gets no key', (second as any).jobId === undefined, second);
+    const row = await db4.first<any>('SELECT * FROM handoffs WHERE id = ?', [p4.handoffId]);
+    check('the handoff is failed as a duplicate approval',
+      row.state === 'failed' && row.failure_reason === 'duplicate_approval', row);
+    const job = await db4.first<any>('SELECT * FROM jobs WHERE id = ?', [(first as any).jobId]);
+    check('the stranded job is cancelled, not left holding the account',
+      job.state === 'cancelled' && job.session_key_ct === null, job);
+    // eslint-disable-next-line no-await-in-loop
+    const junk = await handleCallback(
+      db4, same as any, { state: p4.state, token: 'attacker-junk' }, SIGNING_KEY, CRED_KEY, NOW + 7,
+    );
+    check('a junk token afterwards is still a replay',
+      !junk.ok && (junk as any).reason === 'replay', junk);
+
+    console.log('\n-- callback: an upload already running keeps the replay refusal (#244) --');
+    const db5 = freshDb();
+    const p5 = await preflight(db5, req('alice'), SIGNING_KEY, CALLBACK, NOW) as any;
+    const uploader = new FakeLastFm('Alice');
+    // eslint-disable-next-line no-await-in-loop
+    const one = await handleCallback(
+      db5, uploader as any, { state: p5.state, token: 'tok-a' }, SIGNING_KEY, CRED_KEY, NOW,
+    );
+    await db5.run(
+      `INSERT INTO chunks (job_id, chunk_index, r2_key, start_index, end_index,
+                           entry_count, digest, compressed_bytes, uncompressed_bytes, created_at)
+       VALUES (?, 0, ?, 0, 1, 1, ?, 1, 1, ?)`,
+      [(one as any).jobId, 'test-chunk', 'd', NOW],
+    );
+    // eslint-disable-next-line no-await-in-loop
+    const late = await handleCallback(
+      db5, uploader as any, { state: p5.state, token: 'tok-b' }, SIGNING_KEY, CRED_KEY, NOW + 7,
+    );
+    check('a duplicate during an upload answers replay, not retry',
+      !late.ok && (late as any).reason === 'replay', late);
+    const stillRow = await db5.first<any>('SELECT * FROM handoffs WHERE id = ?', [p5.handoffId]);
+    check('the handoff is left for the upload it is making',
+      stillRow.state === 'pending_upload', stillRow);
+  }
+
+  /*
     Rows claimed before the hash column existed have nothing to compare a
     token against. They fail closed: their user signs in again instead.
   */
@@ -419,8 +484,8 @@ async function main() {
     const first = await h.callback('tok-a') as any;
     check(`the first approval makes the job (${label})`, first.ok && !first.alreadyDone, first);
     const second = await h.callback('tok-b', NOW + 8);
-    check(`the second is still refused as a replay (${label})`,
-      !second.ok && (second as any).reason === 'replay', second);
+    check(`the second answers retry, not a dead end (${label})`,
+      !second.ok && (second as any).reason === 'retry', second);
     const { handoff, job } = await h.rows();
     check(`the handoff is withdrawn (${label})`,
       handoff.state === 'failed' && handoff.failure_reason === 'duplicate_approval'
@@ -542,8 +607,8 @@ async function main() {
     h.lastfm.release('tok-a');
     const [a, b] = await Promise.all([first, second]);
     check('concurrent approvals: the first makes the job', a.ok && !(a as any).alreadyDone, a);
-    check('concurrent approvals: the second is a replay',
-      !b.ok && (b as any).reason === 'replay', b);
+    check('concurrent approvals: the second answers retry',
+      !b.ok && (b as any).reason === 'retry', b);
     const { handoff, job } = await h.rows();
     check('concurrent approvals: the job nobody can upload to is withdrawn',
       handoff.state === 'failed' && job.state === 'cancelled' && job.session_key_ct === null,
@@ -642,7 +707,7 @@ async function main() {
     check('the first exchange makes its job', a.ok, a);
     h.lastfm.release('tok-b');
     const b = await second;
-    check('the second, finding the job, answers replay', !b.ok && (b as any).reason === 'replay', b);
+    check('the second, finding the job, answers retry', !b.ok && (b as any).reason === 'retry', b);
     const { handoff, job } = await h.rows();
     check('and withdraws the job nobody uploaded to',
       handoff.state === 'failed' && handoff.failure_reason === 'duplicate_approval'

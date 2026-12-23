@@ -228,8 +228,17 @@ export type CallbackResult =
       | 'exchange_failed'
       /** The browser that preflighted it withdrew it (`abandonHandoff`). */
       | 'abandoned'
-      /** A replay of an exchanged handoff with a token other than the winner's. */
+      /**
+       * A replay of an exchanged handoff with a token other than the winner's.
+       *
+       * `retry` is the same refusal, for the case Last.fm answered one handoff
+       * twice and this is the redirect the browser sees: the job the first
+       * answer made is withdrawn (the token proves the same account, #244), so
+       * the answer names a way back rather than a dead end. The session is
+       * refused exactly as for `replay` (#157).
+       */
       | 'replay'
+      | 'retry'
       /** Ended while this exchange waited on Last.fm, by a second approval taking it over. */
       | 'superseded';
   };
@@ -534,7 +543,16 @@ async function answerLateCallback(
   if (handoff.job_id) {
     const outcome = replayOutcome(handoff, tokenHash);
     if (!outcome.ok) {
-      await withdrawIfApprovedAgain(sql, client, handoff, token, nowSec, provenAccount);
+      // A second approval of the same account withdraws the job the first
+      // answer made. That is the case the browser sees when Last.fm answers
+      // one handoff twice, so the answer is `retry`, not a dead-end `replay`
+      // (#244). Every other replay — a junk or other account's token, an
+      // upload already running, the exchange-attempt bound — is refused as
+      // before, with no session and no withdrawal.
+      const withdrawn = await withdrawIfApprovedAgain(sql, client, handoff, token, nowSec, provenAccount);
+      if (withdrawn) {
+        return { ok: false, reason: 'retry' };
+      }
     }
     return outcome;
   }
@@ -628,6 +646,9 @@ async function takeOverStalledExchange(
  * `provenAccount` is what this callback's token was already exchanged for
  * (null if Last.fm refused it or it wasn't asked): a token exchanges only
  * once.
+ *
+ * Returns whether it withdrew the job, which is also what tells the caller
+ * the browser can try again (#244).
  */
 async function withdrawIfApprovedAgain(
   sql: Sql,
@@ -636,24 +657,24 @@ async function withdrawIfApprovedAgain(
   token: string,
   nowSec: number,
   provenAccount?: string | null,
-): Promise<void> {
+): Promise<boolean> {
   if (handoff.state !== 'pending_upload' || !handoff.job_id || !handoff.username) {
-    return;
+    return false;
   }
   // Cheap first, so a duplicate during an upload doesn't call Last.fm.
   const uploading = await sql.first<{ n: number }>(
     'SELECT 1 AS n FROM chunks WHERE job_id = ? LIMIT 1', [handoff.job_id],
   );
   if (uploading) {
-    return;
+    return false;
   }
   const account = provenAccount !== undefined
     ? provenAccount
     : await exchangeOtherToken(sql, client, handoff.id, token);
   if (!account || account !== normalizeUsername(handoff.username)) {
-    return;
+    return false;
   }
-  await failHandoff(sql, handoff.id, 'duplicate_approval', nowSec, 'pending_upload', { beforeUpload: true });
+  return failHandoff(sql, handoff.id, 'duplicate_approval', nowSec, 'pending_upload', { beforeUpload: true });
 }
 
 /**
