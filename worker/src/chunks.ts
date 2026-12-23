@@ -297,12 +297,24 @@ export async function uploadChunk(
     return { ok: false, reason: 'storage_unavailable' };
   }
 
+  /*
+    The size check above reads the job's total before any write, so two
+    concurrent uploads can both pass it and together store more than the cap.
+    The insert re-checks the cap inside the same statement, which is the
+    authoritative gate: D1 serialises writes, so the sum it sees already
+    includes every chunk that committed before this one. The blob is written
+    first on purpose (a row must never describe a missing blob); when the
+    insert is refused, the blob it just wrote is removed again.
+  */
+  let changes: number;
   try {
-    await sql.run(
+    const inserted = await sql.run(
       `INSERT INTO chunks (job_id, chunk_index, r2_key, start_index, end_index,
                            entry_count, digest, compressed_bytes, uncompressed_bytes,
                            verified, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?
+        WHERE (SELECT COALESCE(SUM(compressed_bytes), 0) FROM chunks WHERE job_id = ?)
+              + ? <= ?`,
       [
         req.jobId,
         req.chunkIndex,
@@ -314,12 +326,35 @@ export async function uploadChunk(
         req.compressed.byteLength,
         decompressed.length,
         nowSec,
+        req.jobId,
+        req.compressed.byteLength,
+        MAX_JOB_COMPRESSED_BYTES,
       ],
     );
+    changes = inserted.changes;
   } catch {
-    // Lost a race with a concurrent upload of the same chunk. The bytes are
-    // identical by digest, so the winner's row is equally correct.
+    // Lost a race with a concurrent upload of the same chunk: the
+    // UNIQUE(job_id, chunk_index) constraint fired. The bytes are identical by
+    // digest, so the winner's row is equally correct.
     return { ok: true };
+  }
+  if (changes === 0) {
+    /*
+      The conditional insert stored nothing: with the chunks already committed
+      this one would take the job over `MAX_JOB_COMPRESSED_BYTES`. A concurrent
+      upload of the *same* index that won instead leaves a row behind, which is
+      a duplicate of identical bytes, so keep its blob and report success.
+      Otherwise the cap refused us and the blob just written has no row to
+      describe it, so remove it before answering.
+    */
+    const winner = await sql.first<{ one: number }>(
+      'SELECT 1 AS one FROM chunks WHERE job_id = ? AND chunk_index = ?',
+      [req.jobId, req.chunkIndex],
+    );
+    if (!winner) {
+      await blobs.delete([key]);
+      return { ok: false, reason: 'job too large' };
+    }
   }
   return { ok: true };
 }

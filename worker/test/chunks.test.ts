@@ -4,6 +4,7 @@
  * short chunk that would shift every subsequent index.
  */
 import { DatabaseSync } from 'node:sqlite';
+import { randomBytes } from 'node:crypto';
 import { schemaSql } from './schema';
 import { Sql, SqlResult } from '../src/store';
 import {
@@ -17,6 +18,7 @@ import {
   ChunkValidationError,
   MAX_UNCOMPRESSED_BYTES,
   MAX_FIELD_LENGTH,
+  MAX_JOB_COMPRESSED_BYTES,
 } from '../src/chunks';
 import { sha256Hex } from '../src/crypto';
 
@@ -98,6 +100,29 @@ function ndjson(count: number, offset = 0): Uint8Array {
       track: `Track ${offset + i}`,
       album: `Album ${offset + i}`,
       originalTimestampSec: 1_700_000_000 + offset + i,
+    }));
+  }
+  return new TextEncoder().encode(lines.join('\n'));
+}
+
+/**
+ * High-entropy base64 string. Random *bytes*, not a repeating fill: a low-entropy
+ * or patterned string gzips to a few KB no matter how long it is, and the cap
+ * test needs chunks that stay near MAX_COMPRESSED_BYTES after compression.
+ */
+function randB64(n: number): string {
+  return randomBytes(Math.ceil((n * 3) / 4) + 4).toString('base64').replace(/=+$/, '').slice(0, n);
+}
+
+/** A valid chunk of `entries` plays, sized so a dozen of them clear the cap. */
+function bigChunk(entries: number, fieldLen: number, offset: number): Uint8Array {
+  const lines: string[] = [];
+  for (let i = 0; i < entries; i += 1) {
+    lines.push(JSON.stringify({
+      artist: randB64(fieldLen),
+      track: `T${i}`,
+      album: `A${i}`,
+      originalTimestampSec: 1_700_000_000 + offset * 1000 + i,
     }));
   }
   return new TextEncoder().encode(lines.join('\n'));
@@ -259,6 +284,46 @@ async function main() {
   check('blobs deleted', blobs.data.size === 0);
   check('rows deleted',
     (await sql.all('SELECT 1 FROM chunks WHERE job_id = ?', ['j1'])).length === 0);
+
+  console.log('\n-- concurrent uploads cannot exceed the per-job cap --');
+  {
+    /*
+      Reproduces the read-before-write race: the size check reads the job total
+      before any write, so several uploads can each pass it and together store
+      more than MAX_JOB_COMPRESSED_BYTES. Each chunk is a full 1,000 entries of
+      high-entropy text, so a dozen of them is well past the cap.
+    */
+    const capSql = freshDb();
+    const capBlobs = new MemoryBlobs();
+    const ENTRY = 1000; // CHUNK_TRACKS: one full chunk per index
+    const FIELD = 950;  // high-entropy artist → ~730 KB compressed each
+    const N = 12;
+    const payloads = await Promise.all(Array.from({ length: N }, async (_, i) => {
+      const gz = await gzip(bigChunk(ENTRY, FIELD, i));
+      const gzBuf = gz.buffer.slice(gz.byteOffset, gz.byteOffset + gz.byteLength) as ArrayBuffer;
+      return { i, gz: gzBuf, digest: await sha256Hex(gz), size: gz.byteLength };
+    }));
+    const claimed = payloads.reduce((s, p) => s + p.size, 0);
+    check('the batch would exceed the cap if unchecked', claimed > MAX_JOB_COMPRESSED_BYTES, claimed);
+
+    const results = await Promise.all(payloads.map((p) => uploadChunk(capSql, capBlobs, {
+      jobId: 'cap-job', chunkIndex: p.i, startIndex: p.i * ENTRY,
+      digest: p.digest, entryCount: ENTRY, compressed: p.gz,
+    }, NOW)));
+
+    const stored = await capSql.first<{ n: number | null; c: number }>(
+      'SELECT SUM(compressed_bytes) AS n, COUNT(*) AS c FROM chunks WHERE job_id = ?', ['cap-job'],
+    );
+    const rows = Number(stored?.c ?? 0);
+    check('stored bytes stay within the cap', Number(stored?.n ?? 0) <= MAX_JOB_COMPRESSED_BYTES, stored);
+    check('some chunks were refused, so the race was real',
+      rows < N && results.some((r) => !r.ok), { rows, results });
+    check('every refusal said \'job too large\'',
+      results.filter((r) => !r.ok).every((r) => (r as any).reason === 'job too large'),
+      results.filter((r) => !r.ok));
+    check('no orphan blobs from refused chunks', capBlobs.data.size === rows,
+      { blobs: capBlobs.data.size, rows });
+  }
 
   console.log(failures === 0 ? '\nALL PASSED' : `\n${failures} FAILURES`);
   process.exit(failures === 0 ? 0 : 1);
