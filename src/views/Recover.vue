@@ -278,6 +278,9 @@ export default defineComponent({
         if (parsed.skippedRows > 0) {
           this.warningMessage = `${this.warningMessage ? `${this.warningMessage} ` : ''}Skipped ${parsed.skippedRows} plays whose artist, track or date couldn't be read.`;
         }
+        if (parsed.placeholderRows > 0) {
+          this.warningMessage = `${this.warningMessage ? `${this.warningMessage} ` : ''}Left out ${parsed.placeholderRows} plays Spotify labelled "Unknown Artist" or "Unknown Track".`;
+        }
 
         const validListens = await this.scrobblify.removeInvalidListens(
           parsed.listens,

@@ -4,6 +4,7 @@ import SpotifyListen from '@/models/SpotifyListen';
 import StringSimilarity from 'string-similarity';
 import store from '@/store';
 import { sameTrack, TRACK_MATCH_THRESHOLD } from '@/services/TrackMatching';
+import { isPlaceholderPlay } from '@/shared/placeholder-plays';
 
 type DuplicateProgress = (message: string, pagesLoaded: number, totalPages: number) => void;
 
@@ -297,8 +298,16 @@ export default class Scrobblify {
     Parses one Spotify history file. Rows that can't become a play (an artist
     or track that isn't text, or a timestamp that isn't a date) are skipped
     and counted rather than thrown: one odd row used to skip the whole file.
+
+    Rows Spotify itself could not identify ("Unknown Artist" / "Unknown
+    Track") are dropped too, but counted separately: they parse fine and
+    Last.fm accepts them, so the old code sent them and they vanished.
   */
-  public parseSpotifyJson(jsonString: string): { listens: SpotifyListen[]; skippedRows: number } {
+  public parseSpotifyJson(jsonString: string): {
+    listens: SpotifyListen[];
+    skippedRows: number;
+    placeholderRows: number;
+  } {
     // Strip a leading UTF-8 BOM (\uFEFF) and surrounding whitespace before
     // parsing. Some Spotify exports prepend a BOM, which makes JSON.parse fail
     // with "Unrecognized token ''" in Safari/WebKit (the BOM renders as blank).
@@ -311,6 +320,7 @@ export default class Scrobblify {
     };
     const listens: SpotifyListen[] = [];
     let skippedRows = 0;
+    let placeholderRows = 0;
     parsedJson
       .filter((play) => play != null && play.master_metadata_track_name != null)
       .forEach((play) => {
@@ -323,6 +333,10 @@ export default class Scrobblify {
           skippedRows++;
           return;
         }
+        if (isPlaceholderPlay(artistName, trackName)) {
+          placeholderRows++;
+          return;
+        }
         listens.push(new SpotifyListen(
           artistName.split(', ')[0],
           trackName,
@@ -331,7 +345,7 @@ export default class Scrobblify {
           asText(play.master_metadata_album_album_name) || '',
         ));
       });
-    return { listens, skippedRows };
+    return { listens, skippedRows, placeholderRows };
   }
 
   public spotifyJsonToListens(jsonString: string): SpotifyListen[] {
