@@ -4,6 +4,7 @@ import SpotifyListen from '@/models/SpotifyListen';
 import StringSimilarity from 'string-similarity';
 import store from '@/store';
 import { sameTrack, TRACK_MATCH_THRESHOLD } from '@/services/TrackMatching';
+import { artistNameForScrobble } from '@/shared/artist-name';
 
 type DuplicateProgress = (message: string, pagesLoaded: number, totalPages: number) => void;
 
@@ -324,7 +325,7 @@ export default class Scrobblify {
           return;
         }
         listens.push(new SpotifyListen(
-          artistName.split(', ')[0],
+          artistNameForScrobble(artistName),
           trackName,
           listenDate,
           play.ms_played,
