@@ -4,6 +4,7 @@ import SpotifyListen from '@/models/SpotifyListen';
 export type SpotifyJsonParser = (json: string) => {
   listens: SpotifyListen[];
   skippedRows: number;
+  placeholderRows: number;
 };
 
 export type SpotifyFileError = (
@@ -15,6 +16,7 @@ export type SpotifyFileError = (
 export interface ParsedSpotifyHistory {
   listens: SpotifyListen[];
   skippedRows: number;
+  placeholderRows: number;
   historyFiles: string[];
   failedFiles: string[];
 }
@@ -55,6 +57,7 @@ export async function parseSpotifyHistory(
   const listens: SpotifyListen[] = [];
   const failedFiles: string[] = [];
   let skippedRows = 0;
+  let placeholderRows = 0;
 
   for (const name of historyFiles) {
     const shortName = name.split('/').pop() || name;
@@ -74,6 +77,7 @@ export async function parseSpotifyHistory(
         listens.push(listen);
       }
       skippedRows += parsed.skippedRows;
+      placeholderRows += parsed.placeholderRows;
     } catch (error) {
       failedFiles.push(shortName);
       if (onFileError) { onFileError(shortName, 'parse', error); }
@@ -82,6 +86,6 @@ export async function parseSpotifyHistory(
 
   listens.sort((a, b) => a.listenDate.getTime() - b.listenDate.getTime());
   return {
-    listens, skippedRows, historyFiles, failedFiles,
+    listens, skippedRows, placeholderRows, historyFiles, failedFiles,
   };
 }

@@ -4,6 +4,7 @@ import SpotifyListen from '@/models/SpotifyListen';
 import StringSimilarity from 'string-similarity';
 import store from '@/store';
 import { sameTrack, TRACK_MATCH_THRESHOLD } from '@/services/TrackMatching';
+import { parseSpotifyRows } from '@/shared/spotify-row';
 
 type DuplicateProgress = (message: string, pagesLoaded: number, totalPages: number) => void;
 
@@ -297,41 +298,33 @@ export default class Scrobblify {
     Parses one Spotify history file. Rows that can't become a play (an artist
     or track that isn't text, or a timestamp that isn't a date) are skipped
     and counted rather than thrown: one odd row used to skip the whole file.
+
+    Rows Spotify itself could not identify ("Unknown Artist" / "Unknown
+    Track") are dropped too, but counted separately: they parse fine and
+    Last.fm accepts them, so the old code sent them and they vanished.
   */
-  public parseSpotifyJson(jsonString: string): { listens: SpotifyListen[]; skippedRows: number } {
+  public parseSpotifyJson(jsonString: string): {
+    listens: SpotifyListen[];
+    skippedRows: number;
+    placeholderRows: number;
+  } {
     // Strip a leading UTF-8 BOM (\uFEFF) and surrounding whitespace before
     // parsing. Some Spotify exports prepend a BOM, which makes JSON.parse fail
     // with "Unrecognized token ''" in Safari/WebKit (the BOM renders as blank).
     const cleaned = jsonString.replace(/^\uFEFF/, '').trim();
     const parsedJson: any[] = JSON.parse(cleaned);
-    const asText = (value: unknown): string | null => {
-      if (typeof value === 'string') return value;
-      if (typeof value === 'number' && Number.isFinite(value)) return String(value);
-      return null;
+    const parsed = parseSpotifyRows(parsedJson);
+    return {
+      listens: parsed.listens.map((play) => new SpotifyListen(
+        play.artistName,
+        play.trackName,
+        play.listenDate,
+        play.msPlayed,
+        play.albumName,
+      )),
+      skippedRows: parsed.skippedRows,
+      placeholderRows: parsed.placeholderRows,
     };
-    const listens: SpotifyListen[] = [];
-    let skippedRows = 0;
-    parsedJson
-      .filter((play) => play != null && play.master_metadata_track_name != null)
-      .forEach((play) => {
-        const trackName = asText(play.master_metadata_track_name);
-        const artistName = play.master_metadata_album_artist_name == null
-          ? ''
-          : asText(play.master_metadata_album_artist_name);
-        const listenDate = new Date(play.ts);
-        if (trackName === null || artistName === null || Number.isNaN(listenDate.getTime())) {
-          skippedRows++;
-          return;
-        }
-        listens.push(new SpotifyListen(
-          artistName.split(', ')[0],
-          trackName,
-          listenDate,
-          play.ms_played,
-          asText(play.master_metadata_album_album_name) || '',
-        ));
-      });
-    return { listens, skippedRows };
   }
 
   public spotifyJsonToListens(jsonString: string): SpotifyListen[] {

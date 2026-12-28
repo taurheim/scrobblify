@@ -363,7 +363,9 @@ export default defineComponent({
           }
         },
       );
-      const { listens: parsedData, skippedRows, failedFiles } = parsedExport;
+      const {
+        listens: parsedData, skippedRows, placeholderRows, failedFiles,
+      } = parsedExport;
 
       // A Spotify export is split across many files, and one of them being
       // unreadable used to abandon the entire import. Salvaging the rest turns
@@ -387,6 +389,12 @@ export default defineComponent({
       this.logs.push(`Found ${parsedData.length} plays in your spotify listening history.`);
       if (skippedRows > 0) {
         this.logs.push(`Skipped ${skippedRows} plays whose artist, track or date couldn't be read.`);
+      }
+      // Spotify writes "Unknown Artist" / "Unknown Track" for plays it could
+      // not identify. Last.fm accepts those scrobbles and drops them, so they
+      // are left out here instead of being counted as progress.
+      if (placeholderRows > 0) {
+        this.logs.push(`Left out ${placeholderRows} plays Spotify itself labelled "Unknown Artist" or "Unknown Track" — Last.fm doesn't keep those.`);
       }
 
       let newData: SpotifyListen[] = [];
@@ -467,6 +475,7 @@ export default defineComponent({
       trackEvent('upload_parse_completed', {
         total_plays: parsedData.length,
         skipped_rows: skippedRows,
+        placeholder_rows: placeholderRows,
         valid_count: validData.length,
         to_scrobble_count: toBeScrobbled.length,
         checked_duplicates: this.checkDuplicates,
