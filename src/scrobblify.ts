@@ -4,7 +4,7 @@ import SpotifyListen from '@/models/SpotifyListen';
 import StringSimilarity from 'string-similarity';
 import store from '@/store';
 import { sameTrack, TRACK_MATCH_THRESHOLD } from '@/services/TrackMatching';
-import { isPlaceholderPlay } from '@/shared/placeholder-plays';
+import { parseSpotifyRows } from '@/shared/spotify-row';
 
 type DuplicateProgress = (message: string, pagesLoaded: number, totalPages: number) => void;
 
@@ -313,39 +313,18 @@ export default class Scrobblify {
     // with "Unrecognized token ''" in Safari/WebKit (the BOM renders as blank).
     const cleaned = jsonString.replace(/^\uFEFF/, '').trim();
     const parsedJson: any[] = JSON.parse(cleaned);
-    const asText = (value: unknown): string | null => {
-      if (typeof value === 'string') return value;
-      if (typeof value === 'number' && Number.isFinite(value)) return String(value);
-      return null;
+    const parsed = parseSpotifyRows(parsedJson);
+    return {
+      listens: parsed.listens.map((play) => new SpotifyListen(
+        play.artistName,
+        play.trackName,
+        play.listenDate,
+        play.msPlayed,
+        play.albumName,
+      )),
+      skippedRows: parsed.skippedRows,
+      placeholderRows: parsed.placeholderRows,
     };
-    const listens: SpotifyListen[] = [];
-    let skippedRows = 0;
-    let placeholderRows = 0;
-    parsedJson
-      .filter((play) => play != null && play.master_metadata_track_name != null)
-      .forEach((play) => {
-        const trackName = asText(play.master_metadata_track_name);
-        const artistName = play.master_metadata_album_artist_name == null
-          ? ''
-          : asText(play.master_metadata_album_artist_name);
-        const listenDate = new Date(play.ts);
-        if (trackName === null || artistName === null || Number.isNaN(listenDate.getTime())) {
-          skippedRows++;
-          return;
-        }
-        if (isPlaceholderPlay(artistName, trackName)) {
-          placeholderRows++;
-          return;
-        }
-        listens.push(new SpotifyListen(
-          artistName.split(', ')[0],
-          trackName,
-          listenDate,
-          play.ms_played,
-          asText(play.master_metadata_album_album_name) || '',
-        ));
-      });
-    return { listens, skippedRows, placeholderRows };
   }
 
   public spotifyJsonToListens(jsonString: string): SpotifyListen[] {
