@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 /**
  * Scheduler tests.
  *
@@ -2490,7 +2492,4 @@ async function main() {
   process.exit(failures === 0 ? 0 : 1);
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+run(main);

@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 /**
  * `MAX_TRACKS_PER_JOB`'s upload must fit `MAX_JOB_COMPRESSED_BYTES`, measured
  * worst case: every play distinct, so gzip finds no repeats to exploit. Real
@@ -157,7 +159,4 @@ async function main() {
   process.exit(failures === 0 ? 0 : 1);
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+run(main);

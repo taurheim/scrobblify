@@ -171,3 +171,4 @@ console.log(failures === 0 ? '\nALL PASSED' : `\n${failures} FAILURES`);
 if (failures > 0) {
   process.exit(1);
 }
+process.exit(0);

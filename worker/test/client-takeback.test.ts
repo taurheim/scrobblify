@@ -1,3 +1,5 @@
+import { run } from './harness';
+
 /**
  * Tests for the client's take-back path.
  *
@@ -172,4 +174,4 @@ function main() {
   console.log('\nALL PASSED');
 }
 
-main();
+run(main);
